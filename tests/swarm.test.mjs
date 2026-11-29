@@ -1,12 +1,13 @@
 // Regression tests for skills/swarm/scripts/swarm.mjs. Each test drives the real CLI (and, where
-// needed, the real UI server and monitor) against a throwaway SWARM_ROOT. Run: node --test tests/
+// needed, the real UI server and monitor) against a throwaway SWARM_ROOT. Run: node --test
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { execFile, execFileSync } from 'node:child_process';
+import net from 'node:net';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'swarm', 'scripts', 'swarm.mjs');
@@ -48,6 +49,26 @@ function start(root) {
   const as = (name) => (args, opts) => run(root, ['--swarm', id, '--as', name, ...args], opts);
   const board = () => fs.readFileSync(path.join(root, id, 'board.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   return { id, server, as, board, dir: path.join(root, id) };
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+function pagePost(server, id, text) {
+  return new Promise((resolve, reject) => {
+    const q = http.request({ host: '127.0.0.1', port: server.port, agent: false, method: 'POST', path: `/api/post?swarm=${id}`, headers: { 'Content-Type': 'application/json', 'X-Swarm-Token': server.token } }, (r) => {
+      let b = '';
+      r.on('data', (c) => (b += c));
+      r.on('end', () => resolve(JSON.parse(b)));
+    });
+    q.on('error', reject);
+    q.end(JSON.stringify({ text }));
+  });
 }
 function get(port, url, host = `127.0.0.1:${port}`) {
   return new Promise((resolve, reject) => {
@@ -113,6 +134,8 @@ test('quoted mentions, path-like mentions and prototype names wake nobody', () =
   assert.match(r1.out, /no one woken/, r1.out);
   const r2 = S.as('q')(['post', 'hi @constructor and @__proto__']);
   assert.match(r2.out, /no one woken/, r2.out);
+  const r3 = S.as('q')(['post', 'see ``@a1`` and `@a2\nstill code` and\n~~~\n@a3\n~~~\nand @monitor']);
+  assert.match(r3.out, /no one woken/, r3.out);
   assert.notEqual(run(root, ['--swarm', S.id, '--as', 'constructor', 'act', 'x']).code, 0);
   assert.notEqual(S.as('q')(['post', '--channel', 'constructor', 'x']).code, 0);
 });
@@ -124,26 +147,90 @@ test('a channel post naming a non-subscriber is refused, archive needs the creat
   const r = S.as('h')(['post', '--channel', 'api', '@d please look']);
   assert.notEqual(r.code, 0);
   assert.match(r.out, /cannot see #api/);
+  const blind = S.as('d')(['post', '--channel', 'api', 'hello']);
+  assert.notEqual(blind.code, 0);
+  assert.match(blind.out, /subscribe first/);
   assert.notEqual(S.as('d')(['channel', 'archive', 'api']).code, 0);
   assert.equal(S.as('h')(['channel', 'archive', 'api']).code, 0);
+  assert.match(S.as('d')(['channel', 'subscribe', 'api']).out, /archived/);
 });
 
-test('a mention of a killed member wakes nobody, and from the page it goes to the coordinator', async () => {
+test('models are validated and inherit means no model parameter', () => {
+  assert.notEqual(add('m1', 'x', ['--model', 'gpt-9']).code, 0);
+  assert.match(add('m2', 'x', ['--model', 'haiku']).out, /model: "haiku"/);
+  assert.notEqual(C(['model', '--name', 'm2', '--model', 'gpt-9']).code, 0);
+  assert.match(C(['model', '--name', 'm2', '--model', 'inherit']).out, /no model parameter/);
+});
+
+test('wait --since above the cursor keeps the skipped posts unread; a filtered read with no match says so', () => {
+  add('ws');
+  add('wp');
+  const W = S.as('ws');
+  W(['join']);
+  const first = +S.as('wp')(['post', '@ws first']).out.match(/#(\d+)/)[1];
+  S.as('wp')(['post', '@ws second']);
+  const w1 = W(['wait', '--since', String(first), '--timeout', '1']);
+  assert.match(w1.out, /second/);
+  assert.match(w1.out, /cursor stays/);
+  assert.match(W(['wait', '--timeout', '1']).out, /@ws first/);
+  assert.match(W(['read', '--by', 'nobody']).out, /no matching posts/);
+});
+
+test('an added member counts as never joined only after the whole batch of adds', () => {
+  add('j1');
+  add('j2');
+  const mf = path.join(S.dir, 'members.json');
+  const r = JSON.parse(fs.readFileSync(mf, 'utf8'));
+  // Every other unjoined member of the shared swarm is aged too, so j2 is the only fresh add.
+  for (const [n, m] of Object.entries(r.members)) if (n !== 'j2' && !fs.existsSync(path.join(S.dir, 'state', `${n}.json`))) m.created_at = Date.now() - 4 * 60000;
+  fs.writeFileSync(mf, JSON.stringify(r));
+  const st = (n) => C(['status']).out.match(new RegExp(`^${n}\\s+worker\\s+(\\w+)`, 'm'))[1];
+  assert.equal(st('j1'), 'starting');
+  S.as('j2')(['join']);
+  assert.equal(st('j1'), 'stopped');
+});
+
+test('a rejoining instance stops the old instance\'s wait', async () => {
+  add('rj');
+  const R = S.as('rj');
+  R(['join']);
+  const old = runAsync(root, ['--swarm', S.id, '--as', 'rj', 'wait', '--timeout', '60']);
+  const sf = path.join(S.dir, 'state', 'rj.json');
+  for (let i = 0; i < 50 && !JSON.parse(fs.readFileSync(sf, 'utf8')).wait_pid; i++) await sleep(100);
+  R(['join']);
+  const t = Date.now();
+  await old;
+  assert.ok(Date.now() - t < 5000);
+  assert.match(R(['wait', '--timeout', '1']).out, /No post for you/);
+});
+
+test('killing an owner moves its helpers to the next owner up, and mentions of it follow', async () => {
   add('k');
-  C(['kill', '--name', 'k']);
-  add('kp');
-  assert.match(S.as('kp')(['post', '@k are you there']).out, /no one woken/);
-  const body = JSON.stringify({ text: '@k are you there' });
+  S.as('k')(['add', '--name', 'kh', '--brief', 'help k']);
+  assert.match(C(['kill', '--name', 'k']).out, /kh\) now report to coordinator/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(S.dir, 'members.json'), 'utf8')).members.kh.owner, 'coordinator');
+  assert.match(S.as('kh')(['post', '@k [done] helped']).out, /→ @coordinator/);
+  assert.deepEqual((await pagePost(S.server, S.id, '@k are you there')).to, ['coordinator']);
+  assert.deepEqual((await pagePost(S.server, S.id, '@monitor please look')).to, ['coordinator']);
+});
+
+test('the page decodes a body split inside a multibyte character', async () => {
+  const body = Buffer.from(JSON.stringify({ text: 'split → test' }));
+  const cut = body.indexOf(Buffer.from('→')) + 1;
   const res = await new Promise((resolve, reject) => {
-    const q = http.request({ host: '127.0.0.1', port: S.server.port, agent: false, method: 'POST', path: `/api/post?swarm=${S.id}`, headers: { 'Content-Type': 'application/json', 'X-Swarm-Token': S.server.token } }, (r) => {
-      let b = '';
-      r.on('data', (c) => (b += c));
-      r.on('end', () => resolve(JSON.parse(b)));
+    const c = net.connect(S.server.port, '127.0.0.1', async () => {
+      c.write(`POST /api/post?swarm=${S.id} HTTP/1.1\r\nHost: 127.0.0.1:${S.server.port}\r\nContent-Type: application/json\r\nX-Swarm-Token: ${S.server.token}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`);
+      c.write(body.subarray(0, cut));
+      await sleep(200);
+      c.end(body.subarray(cut));
     });
-    q.on('error', reject);
-    q.end(body);
+    let b = '';
+    c.on('data', (d) => (b += d));
+    c.on('end', () => resolve(b));
+    c.on('error', reject);
   });
-  assert.deepEqual(res.to, ['coordinator']);
+  const seq = JSON.parse(res.match(/\{.*\}/)[0]).seq; // the reply is chunked
+  assert.equal(S.board().find((x) => x.seq === seq).text, 'split → test');
 });
 
 test('work between waits resets the idle count', () => {
@@ -174,6 +261,26 @@ test('a post after [done] says it reopened the swarm', () => {
   C2(['add', '--name', 'w', '--brief', 'x']);
   assert.match(C2(['post', '[done] all good']).out, /marked finished/);
   assert.match(C2(['post', '@w one more thing']).out, /reopened/);
+  C2(['post', '[done] all good']);
+  assert.match(C2(['add', '--name', 'w2', '--brief', 'x']).out, /reopened/);
+  // A torn last line (a writer killed mid-append) must not swallow the next post.
+  fs.appendFileSync(path.join(S2.dir, 'board.jsonl'), '{"seq":99,"agent":"w","text":"torn');
+  const n = +C2(['post', 'after the tear']).out.match(/#(\d+)/)[1];
+  assert.match(C2(['read', '--seqs', String(n)]).out, /after the tear/);
+});
+
+test('--help never starts anything, and bin wrappers work from any directory with odd root paths', () => {
+  const r = newRoot();
+  assert.match(run(r, ['start', '--help']).out, /usage:/);
+  assert.match(run(r, ['serve', '--help']).out, /usage:/);
+  assert.equal(fs.existsSync(path.join(r, 'server.json')), false);
+  const rel = `odd 'q' $x`;
+  const out = execFileSync(process.execPath, [CLI, 'start', '--title', 't'], { cwd: r, env: { ...process.env, SWARM_ROOT: rel }, encoding: 'utf8' });
+  servers.push(JSON.parse(fs.readFileSync(path.join(r, rel, 'server.json'), 'utf8')).pid);
+  const id = out.match(/Swarm (\S+) started/)[1];
+  const env = { ...process.env };
+  delete env.SWARM_ROOT;
+  assert.match(execFileSync(path.join(r, rel, id, 'bin', 'coordinator'), ['status'], { cwd: '/', env, encoding: 'utf8' }), /coordinator/);
 });
 
 test('the server refuses foreign Host headers and bad /api/file paths', async () => {
@@ -199,6 +306,70 @@ test('the server refuses foreign Host headers and bad /api/file paths', async ()
 
   const msgs = JSON.parse((await get(port, `/api/messages?swarm=${S.id}&limit=-5`)).body).messages;
   assert.equal(msgs.length, 1);
+
+  const sum = JSON.parse((await get(port, `/api/swarm?swarm=${S.id}`)).body).summary;
+  assert.equal(sum.briefs.a1, 'hand off to @a1 when done');
+  assert.ok(sum.shots.some((x) => x.path === png));
+
+  // A corrupt swarm dir must not break the list (the monitor test below shows ticks survive it too).
+  fs.mkdirSync(path.join(root, 'corrupt'));
+  fs.writeFileSync(path.join(root, 'corrupt', 'swarm.json'), JSON.stringify({ title: 'bad', created_at: Date.now() }));
+  fs.writeFileSync(path.join(root, 'corrupt', 'members.json'), 'null');
+  assert.equal(run(root, ['list']).code, 0);
+  assert.equal((await get(port, '/api/swarms')).status, 200);
+});
+
+test('server.json is owner-only, and a restart keeps the token', async () => {
+  const r = newRoot();
+  const T = start(r);
+  assert.equal(fs.statSync(path.join(r, 'server.json')).mode & 0o777, 0o600);
+  process.kill(T.server.pid);
+  while (alive(T.server.pid)) await sleep(50);
+  assert.match(run(r, ['open', '--swarm', T.id]).out, new RegExp(`#token=${T.server.token}`));
+  servers.push(JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8')).pid);
+});
+
+// A stand-in server: "legacy" answers a bare {ok} as pre-version servers did; "foreign" claims another root.
+const FAKE = `import http from 'node:http'; import fs from 'node:fs';
+const [mode, file] = process.argv.slice(3);
+const s = http.createServer((q, r) => { r.writeHead(200, { 'Content-Type': 'application/json' }); r.end(JSON.stringify(mode === 'legacy' ? { ok: true } : { ok: true, pid: process.pid, root: '/elsewhere' })); });
+s.listen(0, '127.0.0.1', () => fs.writeFileSync(file, JSON.stringify({ port: s.address().port, pid: mode === 'legacy' ? process.pid : 999999, token: 'ab'.repeat(16) })));`;
+async function fakeServer(mode) {
+  const r = newRoot();
+  fs.mkdirSync(path.join(r, 's1'));
+  fs.writeFileSync(path.join(r, 's1', 'swarm.json'), JSON.stringify({ title: 's1', created_at: Date.now() }));
+  const script = path.join(r, 'swarm.mjs');
+  fs.writeFileSync(script, FAKE);
+  const child = spawn(process.execPath, [script, 'serve', mode, path.join(r, 'server.json')], { stdio: 'ignore' });
+  servers.push(child.pid);
+  while (!fs.existsSync(path.join(r, 'server.json'))) await sleep(50);
+  return { r, child, fake: JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8')) };
+}
+
+test('open replaces an older server of this root, and ignores a server of another root on the port', async () => {
+  for (const mode of ['legacy', 'foreign']) {
+    const { r, child, fake } = await fakeServer(mode);
+    const url = (await runAsync(r, ['open', '--swarm', 's1'])).out;
+    const now = JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8'));
+    servers.push(now.pid);
+    assert.notEqual(now.port, fake.port, url);
+    assert.match(url, new RegExp(`127\\.0\\.0\\.1:${now.port}/.*#token=${fake.token}`));
+    assert.equal(alive(child.pid), mode === 'foreign');
+  }
+});
+
+test('open waits out a server stalled on a stale board lock instead of starting a twin', { timeout: 40000 }, async () => {
+  const r = newRoot();
+  const T = start(r);
+  fs.mkdirSync(path.join(T.dir, '.lock'));
+  fs.writeFileSync(path.join(T.dir, '.lock', 'owner'), '99999.dead');
+  const posted = pagePost(T.server, T.id, 'while locked');
+  await sleep(300);
+  const out = (await runAsync(r, ['open', '--swarm', T.id])).out;
+  assert.match(out, new RegExp(`:${T.server.port}/`));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8')).pid, T.server.pid);
+  assert.equal((fs.readFileSync(path.join(r, 'server.log'), 'utf8').match(/swarm UI on/g) || []).length, 1);
+  assert.ok((await posted).ok);
 });
 
 test('concurrent start calls share one server', async () => {
@@ -219,19 +390,21 @@ test('the monitor nudges every stopped member exactly once, past the post rate l
   const dir = path.join(root, id);
   fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
   const old = Date.now() - 300000;
-  const names = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'never'];
+  const names = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'never', 'hlp'];
   const base = { owner: 'coordinator', model: 'inherit', workspace: 'inherit', wake_mode: 'mentions', channels: [], created_at: old, killed: false };
   const members = { coordinator: { ...base, owner: null, role: 'coordinator' }, monitor: { ...base, role: 'monitor' } };
   for (const n of names) members[n] = { ...base, role: 'worker', brief_seq: 1 };
+  members.hlp.owner = 'w1'; // a helper that never joined: its owner, not the coordinator, must be told
   fs.writeFileSync(path.join(dir, 'swarm.json'), JSON.stringify({ version: 1, swarm_id: id, title: 'hand', created_at: old, cwd: '/', done: false }));
   fs.writeFileSync(path.join(dir, 'members.json'), JSON.stringify({ title: 'hand', channels: {}, members }));
   fs.writeFileSync(path.join(dir, 'board.jsonl'), `${JSON.stringify({ seq: 1, agent: 'coordinator', text: 'go', time: Date.now() - 120000, channel: 'main', to: names })}\n`);
   for (const n of names.slice(0, 7)) fs.writeFileSync(path.join(dir, 'state', `${n}.json`), JSON.stringify({ phase: 'left', hb: old, last_read_seq: 0 }));
   const nudges = () => fs.readFileSync(path.join(dir, 'board.jsonl'), 'utf8').split('\n').filter((l) => l.includes('[nudge]'));
   const deadline = Date.now() + 15000;
-  while (nudges().length < 8 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 500));
-  assert.equal(nudges().length, 8);
+  while (nudges().length < 9 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 500));
+  assert.equal(nudges().length, 9);
   assert.ok(nudges().some((l) => l.includes('never joined')));
+  assert.ok(nudges().some((l) => l.includes('"to":["w1"]') && l.includes('@w1 [nudge] hlp')));
   await new Promise((r) => setTimeout(r, 11000)); // one more monitor tick must not repeat them
-  assert.equal(nudges().length, 8);
+  assert.equal(nudges().length, 9);
 });

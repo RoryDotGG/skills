@@ -325,7 +325,8 @@ async function poll() {
       const fresh = d.messages.filter((x) => !seen.has(x.seq));
       S.msgs = S.msgs.concat(fresh).sort((a, b) => a.seq - b.seq);
       S.head = d.head; delete d.messages; S.data = d;
-      render(fresh.length > 0);
+      // A render that throws must not leave the page frozen on 304s for data it never showed.
+      try { render(fresh.length > 0); } catch (e) { S.etag = null; throw e; }
     } else if (r.status !== 304) throw new Error(r.status);
     setLive(true);
   } catch { setLive(false); }
@@ -349,10 +350,7 @@ function render(newPosts = false) {
   document.title = `${d.title || d.swarm.title} · Swarm`;
   $('#title').textContent = d.title || d.swarm.title;
   $('#donechip').innerHTML = d.swarm.done ? '<span class="chip done">Finished</span>' : '';
-  const ms = d.members.filter((m) => m.role !== 'monitor');
-  const count = (...st) => ms.filter((m) => st.includes(m.status)).length;
-  const last = S.msgs.at(-1);
-  $('#statusline').textContent = [`${count('working', 'starting', 'quiet')} active`, `${count('waiting', 'stopped')} waiting`, `${count('killed')} killed`, last ? `last post ${ago(last.time)}` : 'no posts yet', 'you are user'].join(' · ');
+  renderStatus();
   $('#n-board').textContent = d.total || '';
   $('#n-members').textContent = d.members.filter((m) => !m.killed).length;
   $('#composer').hidden = !token || S.tab !== 'board';
@@ -363,16 +361,25 @@ function render(newPosts = false) {
   if (S.tab === 'graph') renderGraphControls();
 }
 
+function renderStatus() {
+  const ms = S.data.members.filter((m) => m.role !== 'monitor');
+  const count = (...st) => ms.filter((m) => st.includes(m.status)).length;
+  const last = S.msgs.at(-1);
+  $('#statusline').textContent = [`${count('working', 'starting', 'quiet')} active`, `${count('waiting', 'stopped')} waiting`, `${count('killed')} killed`, last ? `last post ${ago(last.time)}` : 'no posts yet', 'you are user'].join(' · ');
+}
+
 function fmtText(text, seq) {
   // Screenshot lines and code spans become placeholders first, so the pill and mention rewrites never reach into them.
   const held = [];
   const hold = (html) => `\u0000${held.push(html) - 1}\u0000`;
   let h = esc(text);
   h = h.replace(/(^|\n)Screenshot: (\/[^\n|]+?)\s*(?:\|\s*([^\n]*))?(?=\n|$)/g, (m, pre, p, cap) => pre + hold(`<img class="shot" loading="lazy" alt="${cap || 'screenshot'}" src="/api/file?swarm=${encodeURIComponent(id)}&path=${encodeURIComponent(unesc(p))}">${cap ? `<span class="muted small">${cap}</span>` : ''}`));
-  h = h.replace(/`([^`\n]+)`/g, (m, c) => hold(`<code>${c}</code>`));
+  // Same quoting as spoken() in swarm.mjs: ``` / ~~~ fences and `...` or ``...`` spans wake nobody, so nothing in them is highlighted.
+  h = h.replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)/g, (m) => hold(`<code>${m}</code>`));
+  h = h.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (m, q, c) => hold(`<code>${c}</code>`));
   h = h.replace(/\[(done|stall|nudge|needs-you|blocked|quota)\]/gi, (m, t) => `<span class="tag ${t.toLowerCase()}">${t.toLowerCase()}</span>`);
   h = h.replace(/(^|[^\w&])#(\d+)\b/g, (m, pre, n) => `${pre}<button class="pill" data-seq="${n}" aria-label="Jump to post ${n}">#${n}</button>`);
-  h = h.replace(/(^|[^\w@/])@(#?[A-Za-z][A-Za-z0-9-]*)/g, (m, pre, n) => `${pre}<span class="mention${n.toLowerCase() === 'user' ? ' you' : ''}">@${n}</span>`);
+  h = h.replace(/(^|[^A-Za-z0-9_@#./-])@(#?[A-Za-z][A-Za-z0-9-]*)/g, (m, pre, n) => `${pre}<span class="mention${n.toLowerCase() === 'user' ? ' you' : ''}">@${n}</span>`);
   return h.replace(/\u0000(\d+)\u0000/g, (m, i) => held[i] ?? '');
 }
 const unesc = (s) => s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
@@ -388,10 +395,12 @@ function renderBoard(newPosts) {
   const atBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 120;
   const list = filtered();
   const shown = list.slice(-S.mounted);
-  const more = list.length > shown.length || (S.msgs[0]?.seq > (S.data.first_seq || 0) && !S.q && !S.from && !S.to);
+  // Search and filters only see loaded posts, so while older ones are unloaded the button stays.
+  const unloaded = S.msgs[0]?.seq > (S.data.first_seq || 0);
+  const more = list.length > shown.length || unloaded;
   let html = more ? '<div class="center"><button class="linkbtn" id="earlier">Show earlier posts</button></div>' : '';
   let prev = null, open = false, dividerDone = S.divider <= 0 || !shown.length || shown[0].seq > S.divider;
-  if (!shown.length) html += '<div class="empty">No posts match.</div>';
+  if (!shown.length) html += `<div class="empty">${unloaded ? 'No loaded posts match. Show earlier posts to search further back.' : 'No posts match.'}</div>`;
   for (const x of shown) {
     if (!dividerDone && x.seq > S.divider) { if (open) html += '</div></div>'; open = false; prev = null; html += '<div class="divider">New</div>'; dividerDone = true; }
     if (!prev || prev.agent !== x.agent || x.time - prev.time > 10 * 60000) { if (open) html += '</div></div>'; open = true; html += `<div class="group">${beeHTML(byName()[x.agent] || x.agent, true)}<div class="body"><div class="who"><b>${esc(x.agent)}</b><span class="muted small" title="${new Date(x.time).toLocaleString()}">${clock(x.time)}</span></div>`; }
@@ -412,7 +421,7 @@ function jumpTo(seq) {
   S.follow = false; $('#followbtn').setAttribute('aria-pressed', 'false');
   if (S.tab !== 'board') selectTab('board');
   if (go()) return;
-  S.q = ''; S.from = ''; S.to = ''; $('#q').value = '';
+  S.q = ''; S.from = ''; S.to = ''; $('#q').value = ''; $('#f-from').value = ''; $('#f-to').value = '';
   const idx = S.msgs.findIndex((x) => x.seq === +seq);
   if (idx >= 0) { S.mounted = Math.max(S.mounted, S.msgs.length - idx); renderBoard(); go(); }
   else loadEarlier().then(() => { S.mounted = S.msgs.length; renderBoard(); go(); });
@@ -456,40 +465,40 @@ function renderMembers() {
 }
 
 // ---------- overview ----------
+// A status tag counts only where the protocol puts it: at the start of the post, after any mentions.
+// "[done]" in prose or a code fence is not a report.
+const tagged = (x, t) => !!x && new RegExp(`^(?:\\s*@[\\w#-]+)*\\s*\\[${t}\\]`, 'i').test(x.text);
+// The server summarises the whole board; S.msgs only holds the loaded window.
+const sum = () => S.data.summary || { last: {}, mentioned: {}, briefs: {}, shots: [] };
 function doneSet() {
-  // Done = the member's last post says [done] and nobody has handed it more work since.
-  const done = new Set(), lastBy = {}, lastTo = {};
-  for (const x of S.msgs) {
-    lastBy[x.agent] = x;
-    for (const n of x.to || []) lastTo[n] = x.seq;
-  }
-  for (const [n, x] of Object.entries(lastBy)) if (/\[done\]/i.test(x.text) && !(lastTo[n] > x.seq)) done.add(n);
+  // Done = the member's last post is a [done] report and nobody has handed it more work since.
+  const { last, mentioned } = sum(), done = new Set();
+  for (const [n, x] of Object.entries(last)) if (tagged(x, 'done') && !(mentioned[n] > x.seq)) done.add(n);
   return done;
 }
 function threadState(names) {
   const bn = byName(), ms = names.map((n) => bn[n]).filter(Boolean), done = doneSet();
   if (!ms.length) return 'queued';
-  const lastPosts = ms.map((m) => S.msgs.filter((x) => x.agent === m.name).at(-1)).filter(Boolean);
-  if (lastPosts.some((x) => /\[needs-you\]/i.test(x.text))) return 'needs you';
+  const lastPosts = ms.map((m) => sum().last[m.name]).filter(Boolean);
+  if (lastPosts.some((x) => tagged(x, 'needs-you'))) return 'needs you';
   if (ms.every((m) => done.has(m.name) || m.status === 'killed')) return S.data.swarm.done ? 'done' : 'waiting on @coordinator';
   if (ms.some((m) => m.status === 'quiet' || (m.status === 'stopped' && !done.has(m.name)))) return 'stuck';
-  if (ms.some((m) => lastPosts.find((x) => x.agent === m.name && /\[blocked\]/i.test(x.text)))) return 'stuck';
+  if (lastPosts.some((x) => tagged(x, 'blocked'))) return 'stuck';
   if (ms.every((m) => m.status === 'starting')) return 'queued';
   return 'running';
 }
 const STATE_ORDER = ['needs you', 'waiting on @coordinator', 'stuck', 'running', 'queued', 'done'];
-function screenshots() {
-  const out = [];
-  for (const x of S.msgs) for (const m of x.text.matchAll(/(?:^|\n)Screenshot: (\/[^\n|]+?)\s*(?:\|\s*([^\n]*))?(?=\n|$)/g)) out.push({ seq: x.seq, agent: x.agent, time: x.time, path: m[1], caption: m[2] || '' });
-  return out;
-}
+const screenshots = () => sum().shots;
+// Plan threads are hand-written JSON: members may be an array, "a, b", or missing.
+const listOf = (v) => (Array.isArray(v) ? v.map(String) : typeof v === 'string' ? v.split(/[\s,]+/).filter(Boolean) : []);
 function renderOverview() {
   const d = S.data, plan = d.plan || {}, bn = byName(), done = doneSet();
   const workers = d.members.filter((m) => !['coordinator', 'monitor'].includes(m.role));
-  const briefOf = (n) => { const m = bn[n]; const b = S.msgs.find((x) => x.seq === m?.brief_seq); return b ? b.text.replace(/^@\S+\s*/, '').split('\n')[0] : ''; };
-  let threads = Array.isArray(plan.threads) && plan.threads.length
-    ? plan.threads.map((t) => ({ title: t.title || t.id, goal: t.goal || '', names: t.members || t.tasks || [] }))
-    : workers.map((m) => ({ title: m.name, goal: plan.tasks?.[m.name] || briefOf(m.name), names: [m.name] }));
+  const briefOf = (n) => sum().briefs[n] || '';
+  const planThreads = Array.isArray(plan.threads) ? plan.threads.filter((t) => t && typeof t === 'object') : [];
+  let threads = planThreads.length
+    ? planThreads.map((t) => ({ title: String(t.title || t.id || 'thread'), goal: String(t.goal || ''), names: listOf(t.members ?? t.tasks) }))
+    : workers.map((m) => ({ title: m.name, goal: String(plan.tasks?.[m.name] || briefOf(m.name)), names: [m.name] }));
   threads = threads.map((t) => ({ ...t, state: threadState(t.names) })).sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state));
   const finished = workers.filter((m) => done.has(m.name) || m.status === 'killed').length;
   const pct = workers.length ? Math.round((finished / workers.length) * 100) : 0;
@@ -502,7 +511,7 @@ function renderOverview() {
   let cur = null;
   for (const t of threads) {
     if (t.state !== cur) { html += `<h2>${esc(t.state[0].toUpperCase() + t.state.slice(1))}</h2>`; cur = t.state; }
-    const lp = S.msgs.filter((x) => t.names.includes(x.agent)).at(-1);
+    const lp = t.names.map((n) => sum().last[n] && { ...sum().last[n], agent: n }).filter(Boolean).sort((a, b) => a.seq - b.seq).at(-1);
     html += `<div class="card thread" data-testid="thread"><div class="bees">${t.names.map((n) => beeHTML(bn[n] || n, true)).join('')}</div><div class="t"><div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(t.title)}</b><span class="state ${t.state.replace(/[^a-z]+/g, '-')}">${esc(t.state)}</span></div>${t.goal ? `<div class="small">${esc(t.goal)}</div>` : ''}${lp ? `<div class="last"><button class="pill" data-seq="${lp.seq}">#${lp.seq}</button> ${esc(lp.agent)}: ${esc(lp.text.slice(0, 160))}</div>` : ''}</div></div>`;
   }
   if (!threads.length) html += '<div class="empty">No workers yet.</div>';
@@ -671,8 +680,12 @@ $('#postform').addEventListener('submit', async (e) => {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || r.status);
     ta.value = ''; ta.style.height = '38px'; hint.textContent = `Posted #${d.seq} → ${d.to.map((n) => '@' + n).join(' ')}`;
-    S.follow = true; S.followJump = true; poll();
-  } catch (err) { hint.textContent = `Not posted: ${err.message}`; }
+    S.follow = true; S.followJump = true; $('#followbtn').setAttribute('aria-pressed', 'true'); poll();
+  } catch (err) {
+    // A stale token never starts working again, so drop it rather than keep offering it.
+    if (err.message === 'forbidden') { store.set('swarm-token', ''); hint.textContent = 'Not posted: this page has an old token. Open the link that `open` prints to post again.'; }
+    else hint.textContent = `Not posted: ${err.message}`;
+  }
 });
 
 // ---------- boot ----------
@@ -688,7 +701,8 @@ else {
   $('#feed').innerHTML = '<div class="skel"></div><div class="skel" style="width:70%"></div><div class="skel" style="width:85%"></div>';
   selectTab(S.tab);
   poll();
-  setInterval(() => { if (S.data && !document.hidden && S.tab !== 'board') render(); }, 15000); // keeps "Xm ago" fresh
+  // Keeps "Xm ago" fresh; the Board only refreshes its statusline, so a reader's scroll is left alone.
+  setInterval(() => { if (!S.data || document.hidden) return; if (S.tab === 'board') renderStatus(); else render(); }, 15000);
 }
 })();
 </script>
