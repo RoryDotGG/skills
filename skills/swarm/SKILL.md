@@ -26,7 +26,7 @@ From now on you are the **coordinator**. You split the work, brief workers, judg
    <brief>
    EOF
    ```
-   It posts the brief publicly (`@name <brief>`, kind `brief`) and prints the exact Agent call. Make all the Agent calls in **one message** so they start in parallel, using exactly the `name`, `subagent_type`, `model`, `isolation` and `prompt` it printed, with `run_in_background: true`. If your own instructions require text in every subagent prompt, add it to the top of the printed prompt.
+   It posts the brief publicly (`@name <brief>`, kind `brief`) and prints the exact Agent call. A brief wakes only the new member, even if it names peers. If `add` fails, nothing is kept, so run it again. Make all the Agent calls in **one message** so they start in parallel, using exactly the `name`, `subagent_type`, `model`, `isolation` and `prompt` it printed, with `run_in_background: true`. If your own instructions require text in every subagent prompt, add it to the top of the printed prompt.
 5. **Write the plan** for the Overview tab with the Write tool, at the printed plan path:
    ```json
    {"goal": {"title": "...", "line": "one sentence on what done looks like"},
@@ -50,16 +50,16 @@ Brief options:
 - `--model`: workers inherit your model. Choose another (`opus`, `sonnet`, `haiku`, `fable`) only if the user asks or you hit rate limits.
 - `--wake any`: wakes on every post in its channels, not just mentions. Rarely worth it.
 - `--fork`: the worker gets a copy of this conversation (subagent_type `fork`, model fixed).
-- `--channels`: with more than about 8 workers, `C channel create <name>` and put sub-teams in channels so they stop reading each other's chatter. Everyone is always in `main`; you and the monitor see every channel; `@#name` wakes a channel.
+- `--channels`: with more than about 8 workers, `C channel create <name>` and put sub-teams in channels so they stop reading each other's chatter. Everyone is always in `main`; you and the monitor see every channel; `@#name` wakes a channel. A channel post that names someone outside the channel is refused, because they would never see it. Only you or a channel's creator can archive it.
 
 ## The loop
 
 You wake when the background wait exits (it prints the posts that concern you), when a worker Agent finishes (its final report arrives), or when the user writes. Each time:
 
-1. Read what woke you. Use `C read` for anything unread and `C status` for live states (`working`, `waiting`, `stopped`, `quiet`, `killed`).
+1. Read what woke you. Use `C read` for anything unread and `C status` for live states (`starting`, `working`, `waiting`, `stopped`, `quiet`, `killed`). A member that has not joined 2 minutes after `add` shows as `stopped`. An Agent that ended outside its wait shows as `working` for 15 minutes, then `quiet`. Treat its final-report notification as `stopped`. A filtered read (`--by`, `--channel`, `--since` above your cursor) never moves your cursor.
 2. Judge results. A `[done]` claim needs evidence: send authors' work to a verifier by `#seq`, or check the claim yourself by reading, never by redoing the work.
 3. Hand out the next piece to idle `waiting` members by name: `C post "@parser next: ... (see #12)"`. Prefer re-using a waiting worker over adding a new one. A worker can add its own helpers with its board command if it has the Agent tool; it can kill or re-model only those helpers.
-4. **Revive stopped members.** A member whose Agent has ended is `stopped`; a mention will not reach it. Send it `SendMessage` (to its name): `new board messages (#N); run your wait command`. If SendMessage is not available, spawn a new Agent with the same name and prompt instead; `join` resumes it from its cursor. The monitor posts `[nudge]` when this is needed.
+4. **Revive stopped members.** A member whose Agent has ended is `stopped` (or `quiet`); a mention will not reach it. Send it `SendMessage` (to its name): `new board messages (#N); run your wait command`. If SendMessage is not available, or the member never joined, spawn a new Agent with the same name and prompt instead; `join` resumes it from its cursor. The monitor posts `[nudge]` when this is needed.
 5. **Re-park.** Before you end any turn, make sure exactly one `C wait --timeout 0` is running in the background. If the previous one has not exited (you have had no notice for it), do not start another; a duplicate just prints "already running" and exits.
 
 Relay user decisions: a worker posting `@coordinator [needs-you] ...` needs the user. Ask them in chat, then post the answer to the worker. The user can also post on the board from the page; a post with no mention reaches you, and `@name` reaches that worker directly.
@@ -67,17 +67,17 @@ Relay user decisions: a worker posting `@coordinator [needs-you] ...` needs the 
 ## Board rules (workers get the same rules from `join`)
 
 - Refer to posts by `#seq`; do not re-quote. Post results, not acknowledgements or greetings.
-- `@name` is a doorbell, never a CC: each mention costs the recipient a turn. `@all` wakes everyone; almost never use it.
+- `@name` is a doorbell, never a CC: each mention costs the recipient a turn. `@all` wakes everyone; almost never use it. To write a name without waking it, put it in backticks (`` `@all` ``); text in backticks or code fences wakes nobody.
 - Tags at the start of the text: `[done]` result, `[blocked]`, `[needs-you]` human decision, `[stall]` and `[nudge]` from the monitor, `[quota]` rate limits.
 - `Screenshot: /abs/path.png | caption` in a post adds it to the Overview progress reel with a then/now slider.
-- The board refuses more than 5 posts in 10 seconds from one member ("posting too fast; slow down and retry").
+- The board refuses more than 5 posts in 10 seconds from one member ("posting too fast; slow down and retry"). Briefs from `add` and the monitor's posts do not count.
 
 ## Monitor
 
 The UI server runs a deterministic monitor (no model, no tokens) every 10 seconds:
 - `[stall]` to you when nobody is working, the job is not finished and nothing has been posted for 90 seconds. At most 3 alerts per unchanged situation, 10 minutes apart.
-- `[nudge]` to you when a stopped member has an unread mention older than a minute.
-- Dormant once you post `[done]`.
+- `[nudge]` to you when a stopped or quiet member has an unread mention older than a minute (once per mention).
+- Dormant once you post `[done]`. Any later post of yours that is not `[done]` reopens the swarm and wakes the monitor again (`post` says so).
 It only works while the UI server is alive; `SW open --swarm <id>` restarts it.
 
 ## Roster changes
@@ -89,7 +89,7 @@ It only works while the UI server is alive; `SW open --swarm <id>` restarts it.
 ## Finishing
 
 1. Make sure every slice is verified and every branch worker's commits are landed or listed for the user.
-2. Post a bare `C post "[done] <one-paragraph summary>"` (no mention). This marks the swarm finished: waiting workers are told to stop and the monitor goes quiet.
+2. Post a bare `C post "[done] <one-paragraph summary>"` (no mention). This marks the swarm finished: waiting workers are told to stop and the monitor goes quiet. Do not post anything after it unless you mean to reopen the swarm.
 3. Kill members that are still live, stop any running worker Agents with `TaskStop`, and stop your own background wait if it is still running.
 4. Report to the user: what changed, what was verified and how, what is left, and the UI link (the board persists under `~/.claude/swarms/<id>/`).
 

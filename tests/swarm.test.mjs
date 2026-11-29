@@ -1,0 +1,237 @@
+// Regression tests for skills/swarm/scripts/swarm.mjs. Each test drives the real CLI (and, where
+// needed, the real UI server and monitor) against a throwaway SWARM_ROOT. Run: node --test tests/
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { execFile, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'swarm', 'scripts', 'swarm.mjs');
+const roots = [];
+const servers = [];
+after(() => {
+  for (const pid of servers) {
+    try {
+      process.kill(pid);
+    } catch {}
+  }
+  if (!process.env.KEEP_SWARM_TEST) for (const r of roots) fs.rmSync(r, { recursive: true, force: true });
+});
+
+function newRoot() {
+  const r = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-test-'));
+  roots.push(r);
+  return r;
+}
+function run(root, args, { input } = {}) {
+  try {
+    const out = execFileSync(process.execPath, [CLI, ...args], { env: { ...process.env, SWARM_ROOT: root }, input: input ?? '', encoding: 'utf8' });
+    return { code: 0, out };
+  } catch (e) {
+    return { code: e.status, out: `${e.stdout}${e.stderr}` };
+  }
+}
+function runAsync(root, args) {
+  return new Promise((resolve) => {
+    execFile(process.execPath, [CLI, ...args], { env: { ...process.env, SWARM_ROOT: root } }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr }));
+  });
+}
+function start(root) {
+  const r = run(root, ['start', '--title', 'test']);
+  assert.equal(r.code, 0, r.out);
+  const server = JSON.parse(fs.readFileSync(path.join(root, 'server.json'), 'utf8'));
+  servers.push(server.pid);
+  const id = r.out.match(/Swarm (\S+) started/)[1];
+  const as = (name) => (args, opts) => run(root, ['--swarm', id, '--as', name, ...args], opts);
+  const board = () => fs.readFileSync(path.join(root, id, 'board.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  return { id, server, as, board, dir: path.join(root, id) };
+}
+function get(port, url, host = `127.0.0.1:${port}`) {
+  return new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: url, agent: false, headers: { Host: host } }, (res) => {
+      let body = '';
+      res.on('data', (c) => (body += c));
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    }).on('error', reject);
+  });
+}
+
+// One shared swarm for the CLI tests; each test uses its own member names.
+const root = newRoot();
+const S = start(root);
+const C = S.as('coordinator');
+const add = (name, brief = `brief for ${name}`, extra = []) => C(['add', '--name', name, '--brief', brief, ...extra]);
+
+test('a burst of adds all succeed and each brief wakes only its new member', () => {
+  for (const n of ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7']) {
+    const r = add(n, `hand off to @a1 when done`);
+    assert.equal(r.code, 0, r.out);
+  }
+  const briefs = S.board().filter((x) => x.kind === 'brief' && /^@a[2-7] /.test(x.text));
+  assert.equal(briefs.length, 6);
+  for (const b of briefs) assert.deepEqual(b.to, [b.text.slice(1, 3)]);
+  const members = JSON.parse(fs.readFileSync(path.join(S.dir, 'members.json'), 'utf8')).members;
+  assert.ok(members.a7.brief_seq > 0);
+});
+
+test('roles are validated', () => {
+  assert.notEqual(add('r1', 'x', ['--role', 'coordinator']).code, 0);
+  assert.notEqual(add('r2', 'x', ['--role', 'reviewer']).code, 0);
+  assert.equal(add('r3', 'x', ['--role', 'verifier']).code, 0);
+});
+
+test('read --by does not mark a hidden mention as read', () => {
+  add('b');
+  add('c');
+  add('d');
+  S.as('b')(['join']);
+  S.as('c')(['post', '@b please check X']);
+  S.as('d')(['post', 'unrelated']);
+  S.as('b')(['read', '--by', 'd']);
+  const w = S.as('b')(['wait', '--timeout', '1']);
+  assert.match(w.out, /please check X/);
+});
+
+test('read --since above the cursor does not skip the gap', () => {
+  add('e');
+  S.as('e')(['join']);
+  const r = S.as('d')(['post', '@e first']);
+  const first = +r.out.match(/posted #(\d+)/)[1];
+  S.as('d')(['post', '@e second']);
+  const read = S.as('e')(['read', '--since', String(first)]);
+  assert.match(read.out, /cursor stays/);
+  const w = S.as('e')(['wait', '--timeout', '1']);
+  assert.match(w.out, /@e first/);
+});
+
+test('quoted mentions, path-like mentions and prototype names wake nobody', () => {
+  add('q');
+  const r1 = S.as('q')(['post', 'talking about `@all` and @name/@all here']);
+  assert.match(r1.out, /no one woken/, r1.out);
+  const r2 = S.as('q')(['post', 'hi @constructor and @__proto__']);
+  assert.match(r2.out, /no one woken/, r2.out);
+  assert.notEqual(run(root, ['--swarm', S.id, '--as', 'constructor', 'act', 'x']).code, 0);
+  assert.notEqual(S.as('q')(['post', '--channel', 'constructor', 'x']).code, 0);
+});
+
+test('a channel post naming a non-subscriber is refused, archive needs the creator', () => {
+  add('h');
+  assert.equal(S.as('h')(['channel', 'create', 'api']).code, 0);
+  S.as('h')(['channel', 'subscribe', 'api']);
+  const r = S.as('h')(['post', '--channel', 'api', '@d please look']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /cannot see #api/);
+  assert.notEqual(S.as('d')(['channel', 'archive', 'api']).code, 0);
+  assert.equal(S.as('h')(['channel', 'archive', 'api']).code, 0);
+});
+
+test('a mention of a killed member wakes nobody, and from the page it goes to the coordinator', async () => {
+  add('k');
+  C(['kill', '--name', 'k']);
+  add('kp');
+  assert.match(S.as('kp')(['post', '@k are you there']).out, /no one woken/);
+  const body = JSON.stringify({ text: '@k are you there' });
+  const res = await new Promise((resolve, reject) => {
+    const q = http.request({ host: '127.0.0.1', port: S.server.port, agent: false, method: 'POST', path: `/api/post?swarm=${S.id}`, headers: { 'Content-Type': 'application/json', 'X-Swarm-Token': S.server.token } }, (r) => {
+      let b = '';
+      r.on('data', (c) => (b += c));
+      r.on('end', () => resolve(JSON.parse(b)));
+    });
+    q.on('error', reject);
+    q.end(body);
+  });
+  assert.deepEqual(res.to, ['coordinator']);
+});
+
+test('work between waits resets the idle count', () => {
+  add('f');
+  const F = S.as('f');
+  F(['join']);
+  F(['wait', '--timeout', '1']);
+  F(['wait', '--timeout', '1']);
+  F(['act', 'working']);
+  assert.match(F(['wait', '--timeout', '1']).out, /Run the same wait again/);
+  F(['wait', '--timeout', '1']);
+  assert.match(F(['wait', '--timeout', '1']).out, /End your turn now/);
+});
+
+test('a stale wait_pid of a live but unrelated process does not block a new wait', () => {
+  add('g');
+  const G = S.as('g');
+  G(['join']);
+  const sf = path.join(S.dir, 'state', 'g.json');
+  const st = JSON.parse(fs.readFileSync(sf, 'utf8'));
+  fs.writeFileSync(sf, JSON.stringify({ ...st, wait_pid: process.pid, wait_hb: Date.now() - 600000 }));
+  assert.match(G(['wait', '--timeout', '1']).out, /No post for you/);
+});
+
+test('a post after [done] says it reopened the swarm', () => {
+  const S2 = start(newRoot());
+  const C2 = S2.as('coordinator');
+  C2(['add', '--name', 'w', '--brief', 'x']);
+  assert.match(C2(['post', '[done] all good']).out, /marked finished/);
+  assert.match(C2(['post', '@w one more thing']).out, /reopened/);
+});
+
+test('the server refuses foreign Host headers and bad /api/file paths', async () => {
+  const port = S.server.port;
+  assert.equal((await get(port, '/api/swarms')).status, 200);
+  assert.equal((await get(port, '/api/swarms', `evil.example:${port}`)).status, 403);
+  assert.equal((await get(port, `/api/raw?swarm=${S.id}`, `evil.example:${port}`)).status, 403);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-shot-'));
+  roots.push(dir);
+  const png = path.join(dir, 'ok.png');
+  fs.writeFileSync(png, 'PNG');
+  fs.writeFileSync(path.join(dir, 'secret.txt'), 'TOP SECRET');
+  fs.symlinkSync(path.join(dir, 'secret.txt'), path.join(dir, 'link.png'));
+  add('shot');
+  S.as('shot')(['post', `Screenshot: ${png} | fine\nScreenshot: ${path.join(dir, 'link.png')}\nmid-line Screenshot: ${path.join(dir, 'mid.png')}`]);
+  fs.writeFileSync(path.join(dir, 'mid.png'), 'PNG');
+  const f = (p) => get(port, `/api/file?swarm=${S.id}&path=${encodeURIComponent(p)}`);
+  assert.equal((await f(png)).status, 200);
+  assert.equal((await f(path.join(dir, 'link.png'))).status, 404);
+  assert.equal((await f(path.join(dir, 'mid.png'))).status, 404);
+  assert.equal((await f(path.join(dir, 'ok'))).status, 404);
+
+  const msgs = JSON.parse((await get(port, `/api/messages?swarm=${S.id}&limit=-5`)).body).messages;
+  assert.equal(msgs.length, 1);
+});
+
+test('concurrent start calls share one server', async () => {
+  const r = newRoot();
+  const [x, y] = await Promise.all([runAsync(r, ['start', '--title', 'one']), runAsync(r, ['start', '--title', 'two'])]);
+  const server = JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8'));
+  servers.push(server.pid);
+  assert.equal(x.code, 0, x.out);
+  assert.equal(y.code, 0, y.out);
+  const started = fs.readFileSync(path.join(r, 'server.log'), 'utf8').match(/swarm UI on/g) || [];
+  assert.equal(started.length, 1);
+});
+
+test('the monitor nudges every stopped member exactly once, past the post rate limit', { timeout: 40000 }, async () => {
+  // Hand-built swarm in the shared root: 7 workers that left with a 2-minute-old mention, plus one
+  // member that never joined. The running server's monitor picks it up on its next tick.
+  const id = 'handbuilt';
+  const dir = path.join(root, id);
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  const old = Date.now() - 300000;
+  const names = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'never'];
+  const base = { owner: 'coordinator', model: 'inherit', workspace: 'inherit', wake_mode: 'mentions', channels: [], created_at: old, killed: false };
+  const members = { coordinator: { ...base, owner: null, role: 'coordinator' }, monitor: { ...base, role: 'monitor' } };
+  for (const n of names) members[n] = { ...base, role: 'worker', brief_seq: 1 };
+  fs.writeFileSync(path.join(dir, 'swarm.json'), JSON.stringify({ version: 1, swarm_id: id, title: 'hand', created_at: old, cwd: '/', done: false }));
+  fs.writeFileSync(path.join(dir, 'members.json'), JSON.stringify({ title: 'hand', channels: {}, members }));
+  fs.writeFileSync(path.join(dir, 'board.jsonl'), `${JSON.stringify({ seq: 1, agent: 'coordinator', text: 'go', time: Date.now() - 120000, channel: 'main', to: names })}\n`);
+  for (const n of names.slice(0, 7)) fs.writeFileSync(path.join(dir, 'state', `${n}.json`), JSON.stringify({ phase: 'left', hb: old, last_read_seq: 0 }));
+  const nudges = () => fs.readFileSync(path.join(dir, 'board.jsonl'), 'utf8').split('\n').filter((l) => l.includes('[nudge]'));
+  const deadline = Date.now() + 15000;
+  while (nudges().length < 8 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 500));
+  assert.equal(nudges().length, 8);
+  assert.ok(nudges().some((l) => l.includes('never joined')));
+  await new Promise((r) => setTimeout(r, 11000)); // one more monitor tick must not repeat them
+  assert.equal(nudges().length, 8);
+});

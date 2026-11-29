@@ -46,7 +46,7 @@ nav[role=tablist] button { background: none; border: 0; padding: 8px 0; border-b
 nav[role=tablist] button[aria-selected=true] { color: var(--foreground); border-bottom-color: var(--foreground); }
 nav[role=tablist] .n { font-size: 12px; margin-left: 4px; color: var(--muted); }
 main { padding: 16px 0 120px; }
-[role=tabpanel][hidden] { display: none; }
+[hidden] { display: none !important; }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
 .stack > * + * { margin-top: 12px; }
 h2 { font-size: 13px; font-weight: 600; margin: 20px 0 8px; color: var(--muted); }
@@ -233,8 +233,11 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
-if (hash.get('token')) store.set('swarm-token', hash.get('token'));
-const token = hash.get('token') || store.get('swarm-token', '');
+// The server's token is hex; refusing anything else keeps a crafted #token= link from injecting markup.
+const isToken = (t) => typeof t === 'string' && /^[0-9a-f]{16,64}$/.test(t);
+if (isToken(hash.get('token'))) store.set('swarm-token', hash.get('token'));
+const stored = store.get('swarm-token', '');
+const token = isToken(hash.get('token')) ? hash.get('token') : isToken(stored) ? stored : '';
 
 const S = {
   data: null, msgs: [], head: -1, etag: null, tab: store.get('swarm-tab', 'overview'),
@@ -346,7 +349,7 @@ function render(newPosts = false) {
   document.title = `${d.title || d.swarm.title} · Swarm`;
   $('#title').textContent = d.title || d.swarm.title;
   $('#donechip').innerHTML = d.swarm.done ? '<span class="chip done">Finished</span>' : '';
-  const ms = d.members.filter((m) => m.role !== 'monitor' || m.status !== 'killed');
+  const ms = d.members.filter((m) => m.role !== 'monitor');
   const count = (...st) => ms.filter((m) => st.includes(m.status)).length;
   const last = S.msgs.at(-1);
   $('#statusline').textContent = [`${count('working', 'starting', 'quiet')} active`, `${count('waiting', 'stopped')} waiting`, `${count('killed')} killed`, last ? `last post ${ago(last.time)}` : 'no posts yet', 'you are user'].join(' · ');
@@ -361,13 +364,16 @@ function render(newPosts = false) {
 }
 
 function fmtText(text, seq) {
+  // Screenshot lines and code spans become placeholders first, so the pill and mention rewrites never reach into them.
+  const held = [];
+  const hold = (html) => `\u0000${held.push(html) - 1}\u0000`;
   let h = esc(text);
+  h = h.replace(/(^|\n)Screenshot: (\/[^\n|]+?)\s*(?:\|\s*([^\n]*))?(?=\n|$)/g, (m, pre, p, cap) => pre + hold(`<img class="shot" loading="lazy" alt="${cap || 'screenshot'}" src="/api/file?swarm=${encodeURIComponent(id)}&path=${encodeURIComponent(unesc(p))}">${cap ? `<span class="muted small">${cap}</span>` : ''}`));
+  h = h.replace(/`([^`\n]+)`/g, (m, c) => hold(`<code>${c}</code>`));
   h = h.replace(/\[(done|stall|nudge|needs-you|blocked|quota)\]/gi, (m, t) => `<span class="tag ${t.toLowerCase()}">${t.toLowerCase()}</span>`);
-  h = h.replace(/`([^`\n]+)`/g, '<code>$1</code>');
   h = h.replace(/(^|[^\w&])#(\d+)\b/g, (m, pre, n) => `${pre}<button class="pill" data-seq="${n}" aria-label="Jump to post ${n}">#${n}</button>`);
-  h = h.replace(/(^|[^\w@])@(#?[A-Za-z][A-Za-z0-9-]*)/g, (m, pre, n) => `${pre}<span class="mention${n.toLowerCase() === 'user' ? ' you' : ''}">@${n}</span>`);
-  h = h.replace(/(^|\n)Screenshot: (\/[^\n|]+?)\s*(?:\|\s*([^\n]*))?(?=\n|$)/g, (m, pre, p, cap) => `${pre}<img class="shot" loading="lazy" alt="${cap ? esc(cap) : 'screenshot'}" src="/api/file?swarm=${encodeURIComponent(id)}&path=${encodeURIComponent(unesc(p))}">${cap ? `<span class="muted small">${cap}</span>` : ''}`);
-  return h;
+  h = h.replace(/(^|[^\w@/])@(#?[A-Za-z][A-Za-z0-9-]*)/g, (m, pre, n) => `${pre}<span class="mention${n.toLowerCase() === 'user' ? ' you' : ''}">@${n}</span>`);
+  return h.replace(/\u0000(\d+)\u0000/g, (m, i) => held[i] ?? '');
 }
 const unesc = (s) => s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 
@@ -384,7 +390,8 @@ function renderBoard(newPosts) {
   const shown = list.slice(-S.mounted);
   const more = list.length > shown.length || (S.msgs[0]?.seq > (S.data.first_seq || 0) && !S.q && !S.from && !S.to);
   let html = more ? '<div class="center"><button class="linkbtn" id="earlier">Show earlier posts</button></div>' : '';
-  let prev = null, open = false, dividerDone = S.divider <= 0 || shown[0].seq > S.divider;
+  let prev = null, open = false, dividerDone = S.divider <= 0 || !shown.length || shown[0].seq > S.divider;
+  if (!shown.length) html += '<div class="empty">No posts match.</div>';
   for (const x of shown) {
     if (!dividerDone && x.seq > S.divider) { if (open) html += '</div></div>'; open = false; prev = null; html += '<div class="divider">New</div>'; dividerDone = true; }
     if (!prev || prev.agent !== x.agent || x.time - prev.time > 10 * 60000) { if (open) html += '</div></div>'; open = true; html += `<div class="group">${beeHTML(byName()[x.agent] || x.agent, true)}<div class="body"><div class="who"><b>${esc(x.agent)}</b><span class="muted small" title="${new Date(x.time).toLocaleString()}">${clock(x.time)}</span></div>`; }
@@ -395,7 +402,8 @@ function renderBoard(newPosts) {
   }
   if (open) html += '</div></div>';
   feed.innerHTML = html;
-  if (S.follow && (newPosts ? atBottom || S.followJump : true)) { S.followJump = false; window.scrollTo(0, document.body.scrollHeight); }
+  // Re-renders without new posts (status ticks, filters, Show more) must not yank a reader who scrolled up.
+  if (S.follow && (S.followJump || (newPosts && atBottom))) { S.followJump = false; window.scrollTo(0, document.body.scrollHeight); }
   if (!document.hidden) store.set(`swarm-seen-${id}`, S.head);
 }
 
@@ -449,9 +457,13 @@ function renderMembers() {
 
 // ---------- overview ----------
 function doneSet() {
-  const done = new Set(), lastBy = {};
-  for (const x of S.msgs) lastBy[x.agent] = x;
-  for (const [n, x] of Object.entries(lastBy)) if (/\[done\]/i.test(x.text)) done.add(n);
+  // Done = the member's last post says [done] and nobody has handed it more work since.
+  const done = new Set(), lastBy = {}, lastTo = {};
+  for (const x of S.msgs) {
+    lastBy[x.agent] = x;
+    for (const n of x.to || []) lastTo[n] = x.seq;
+  }
+  for (const [n, x] of Object.entries(lastBy)) if (/\[done\]/i.test(x.text) && !(lastTo[n] > x.seq)) done.add(n);
   return done;
 }
 function threadState(names) {
@@ -669,7 +681,7 @@ async function picker() {
   $('#title').textContent = 'Swarms';
   const d = await (await fetch('/api/swarms')).json();
   $('#statusline').textContent = `${d.swarms.length} swarm${d.swarms.length === 1 ? '' : 's'} on this machine`;
-  $('#tab-overview').innerHTML = d.swarms.length ? d.swarms.map((s) => `<a class="swarm-link" href="/?swarm=${encodeURIComponent(s.id)}${token ? '#token=' + token : ''}"><span><b>${esc(s.title)}</b><br><span class="muted small">${esc(s.id)} · ${esc(s.cwd || '')}</span></span><span class="muted small" style="text-align:right">${s.done ? 'finished' : 'active'}<br>${s.posts} posts · ${ago(s.last_time)}</span></a>`).join('') : '<div class="empty">No swarm in this conversation. Start one with /swarm &lt;task&gt;.</div>';
+  $('#tab-overview').innerHTML = d.swarms.length ? d.swarms.map((s) => `<a class="swarm-link" href="/?swarm=${encodeURIComponent(s.id)}${token ? '#token=' + encodeURIComponent(token) : ''}"><span><b>${esc(s.title)}</b><br><span class="muted small">${esc(s.id)} · ${esc(s.cwd || '')}</span></span><span class="muted small" style="text-align:right">${s.done ? 'finished' : 'active'}<br>${s.posts} posts · ${ago(s.last_time)}</span></a>`).join('') : '<div class="empty">No swarm in this conversation. Start one with /swarm &lt;task&gt;.</div>';
 }
 if (!id) picker();
 else {
