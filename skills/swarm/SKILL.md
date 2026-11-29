@@ -1,15 +1,23 @@
 ---
 name: swarm
-description: (Preview, quota heavy) Claude Code only. Turn this conversation into the coordinator of an agent swarm. Named background workers coordinate only through one shared append-only board and wake each other with @mentions, while a live Swarm UI (Overview, Board, Members, Graph, Raw) runs in the browser. Only runs when the user types /swarm <task>; never start a swarm from an ordinary request (use a single Agent call instead).
-disable-model-invocation: true
+description: (Preview, quota heavy) Claude Code only. Turn this conversation into the coordinator of an agent swarm. Named background workers coordinate through one shared board with a live browser UI, authors work in their own git worktrees, and the coordinator merges their branches back with one command. Use when the user types /swarm <task>, or when a coding task is too big to do well inline - it splits into 3 or more slices that touch separate files, and changes roughly 15 or more files or several modules in all. Your instinct is to do such work yourself in one context; at that size, propose a swarm to the user first (slices, roster, cost) and start it only on their yes. For smaller or tightly coupled work, do it yourself or use ordinary subagents.
 argument-hint: <task for the swarm>
 ---
 
 # /swarm
 
-Run this only when the user typed `/swarm` in their message, or a swarm from this conversation is already active. Otherwise stop and do the task with ordinary subagents.
+Run this when the user typed `/swarm`, said yes to your proposal of a swarm, or a swarm from this conversation is already active. Otherwise stop and do the task yourself or with ordinary subagents.
 
-Task from the user: $ARGUMENTS
+Task from the user: $ARGUMENTS (empty when you proposed the swarm: the task is the one the user agreed to)
+
+## When to propose a swarm
+
+Your default is to do work inline, one file after another. For large work that default is wrong: one context does the slices in series, fills up and loses detail, while a swarm runs them in parallel, each author in its own worktree, and you only split, judge and merge. Propose a swarm, without being asked, when all of these hold:
+- the work splits into 3 or more slices that touch separate files or modules;
+- each slice is real work (several files, or more than a few minutes of agent time);
+- the whole is large: roughly 15 or more files to change, or several modules or packages.
+
+Do not propose one for a single-file fix, tightly coupled changes that must move together, quick questions, or work the user wants done right here. To propose, send one short message: the slices with the files each owns, the roster (authors on `--workspace branch`, about one verifier per 2 to 4 authors), that you will merge the branches into the current checkout with `land`, and that it costs several full agent sessions of quota. Start only on the user's yes; their yes also covers the `land` merges into the current branch.
 
 From now on you are the **coordinator**. You split the work, brief workers, judge their results and report to the user. You do not do the technical work yourself: no editing project files, no running the project's tests. Reading enough to split the work well is fine.
 
@@ -46,7 +54,7 @@ Workers start with a clean context (unless `--fork`), so each brief must stand a
 
 Brief options:
 - `--workspace inherit` (default): shares your working copy. Use it for readers, auditors and verifiers, and for authors with clearly separate files.
-- `--workspace branch`: the Agent runs with `isolation: "worktree"` on its own branch. Use it for authors who could collide. They must commit before posting `[done]`; you land the branches at the end (ask the user before merging into their branch).
+- `--workspace branch`: the Agent runs with `isolation: "worktree"` on its own branch. Use it for every author in a large change. At `join` it records its worktree and branch (`status` shows them); if it is not in a worktree of its own, `join` tells it to stop and post `[blocked]`. Authors must commit before posting `[done]`; you merge them with `land` (see Landing). Ask the user before merging into their branch, unless they already agreed when you proposed the swarm.
 - `--model`: workers inherit your model (`inherit`). Choose another (`opus`, `sonnet`, `haiku`, `fable`; anything else is refused) only if the user asks or you hit rate limits.
 - `--wake any`: wakes on every post in its channels, not just mentions. Rarely worth it.
 - `--fork`: the worker gets a copy of this conversation (subagent_type `fork`, model fixed).
@@ -80,6 +88,15 @@ The UI server runs a deterministic monitor (no model, no tokens) every 10 second
 - Dormant once you post `[done]`. Any later post or `add` of yours that is not `[done]` reopens the swarm and wakes the monitor again (both say so).
 It only works while the UI server is alive; `SW open --swarm <id>` restarts it, and replaces a server still running older code.
 
+## Landing
+
+`C land` merges each branch member's committed work into the branch checked out at the swarm's `--cwd`, one `--no-ff` merge per member in the order you added them. `--name a,b` lands only those members; `--dry-run` lists what would merge without touching anything.
+- Your checkout must have no uncommitted changes to tracked files; `land` refuses otherwise.
+- A member with uncommitted changes in its worktree is skipped (ask it to commit). A branch with nothing new is skipped.
+- A conflict is aborted at once, so your checkout is never left mid-merge, and `land` names the files. Post to that author: `@name merge <your branch> into yours, resolve, commit, then post [done]`, and run `land` again when it reports back.
+- `land` posts one line to the board (no mentions) recording what merged, conflicted or was skipped.
+- After landing, have a verifier (or the project's checks) run on the merged result before you post `[done]`. Land early slices as they finish if later ones build on them.
+
 ## Roster changes
 
 - `C kill --name <n>`: permanent; names cannot be reused. Waiting members cost nothing, so never kill to pause. The Agent stops at its next board command (use `TaskStop` to stop it at once). Killing a worker does not kill its helpers: they now report to its owner, and mentions of the killed name reach that owner. Land a branch worker's commits before killing it.
@@ -88,7 +105,7 @@ It only works while the UI server is alive; `SW open --swarm <id>` restarts it, 
 
 ## Finishing
 
-1. Make sure every slice is verified and every branch worker's commits are landed or listed for the user.
+1. Make sure every slice is verified and every branch worker's commits are landed with `C land` (and checked together) or listed for the user.
 2. Post a bare `C post "[done] <one-paragraph summary>"` (no mention). This marks the swarm finished: waiting workers are told to stop and the monitor goes quiet. Do not post anything after it unless you mean to reopen the swarm.
 3. Kill members that are still live, stop any running worker Agents with `TaskStop`, and stop your own background wait if it is still running.
 4. Report to the user: what changed, what was verified and how, what is left, and the UI link (the board persists under `~/.claude/swarms/<id>/`).

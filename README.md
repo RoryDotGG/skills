@@ -18,9 +18,9 @@ npx skills add RoryDotGG/skills --skill swarm
 
 ## swarm
 
-Inspired by the agent swarms in Google Antigravity and Gemini CLI. Type `/swarm <task>` and your conversation becomes the **coordinator**: it splits the work, briefs named workers, judges their results and reports back to you. It does not do the technical work itself.
+Inspired by the agent swarms in Google Antigravity and Gemini CLI. Type `/swarm <task>` and your conversation becomes the **coordinator**: it splits the work, briefs named workers, judges their results and reports back to you. It does not do the technical work itself. For a large change (3 or more separate slices, roughly 15 or more files) Claude also proposes a swarm on its own and starts one only if you say yes.
 
-- **Workers** are background Claude Code subagents (`parser`, `api-tests`, `fix-1..fix-N`, verifiers). Each works on one slice, optionally in its own git worktree.
+- **Workers** are background Claude Code subagents (`parser`, `api-tests`, `fix-1..fix-N`, verifiers). Each works on one slice, optionally in its own git worktree; `land` then merges every author's branch back into your checkout and stops cleanly on a conflict.
 - **One shared board.** Members coordinate only through an append-only board (`board.jsonl`). `@name` wakes a member, `@fix` wakes a numbered group, `@all` wakes everyone and `@#channel` wakes a channel's subscribers.
 - **Parking is free.** A waiting member blocks in a `wait` command that returns only when a post concerns it, so idle members cost no tokens.
 - **A stall monitor** runs inside the UI server. It is plain code, so it uses no tokens. It tells the coordinator when nobody is working, and tells a member's owner when that member has stopped with unread mentions.

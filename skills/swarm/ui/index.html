@@ -476,7 +476,7 @@ function renderMembers() {
     for (const m of list.sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name))) {
       const act = m.status === 'working' || m.status === 'starting';
       html += `<div class="mrow" data-testid="member">${beeHTML(m)}<div class="info"><div class="line1"><b>${esc(m.name)}</b><span class="chip">${esc(m.role)}</span>${m.owner && m.owner !== 'coordinator' ? `<span class="muted small">helper of ${esc(m.owner)}</span>` : ''}</div>
-        <div class="facts">${esc(m.model)} · wakes on ${esc(m.wake_mode)} · ${esc(m.workspace)}${m.channels.length ? ' · ' + m.channels.map((c) => '#' + esc(c)).join(' ') : ''}</div>
+        <div class="facts">${esc(m.model)} · wakes on ${esc(m.wake_mode)} · ${esc(m.branch ? `branch ${m.branch}` : m.workspace)}${m.channels.length ? ' · ' + m.channels.map((c) => '#' + esc(c)).join(' ') : ''}</div>
         <div class="activity${act ? ' live' : ''}">${esc(m.activity || (m.status === 'starting' ? 'spawning' : ''))}</div></div>
         <div class="stat"><div style="display:flex;gap:6px;align-items:center;justify-content:flex-end"><span class="dot ${m.status}"></span>${statusText(m)}</div>${m.posts} posts · ${m.unread} unread${m.pending.length ? `<br><span style="color:var(--primary)">mentioned #${m.pending.at(-1)}</span>` : ''}</div></div>`;
     }

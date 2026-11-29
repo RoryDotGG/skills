@@ -314,7 +314,7 @@ function snapshot(p) {
       name, role: m.role, owner: m.owner, model: m.model, workspace: m.workspace, wake_mode: m.wake_mode,
       channels: m.channels || [], killed: !!m.killed, created_at: m.created_at, brief_seq: m.brief_seq,
       status: memberStatus(m, s, t, batch[m.owner]), cursor, unread, pending, posts, last_post: lastPost,
-      activity: s?.activity || '', activity_at: s?.activity_at || 0,
+      activity: s?.activity || '', activity_at: s?.activity_at || 0, branch: s?.branch || null,
     };
   });
   return { swarm, roster, board, members };
@@ -371,6 +371,15 @@ function touch(p, as, patch = {}) {
   // Any command between waits is activity, so the run of empty waits starts again.
   setState(p, as, { phase: 'working', idle_waits: 0, ...patch });
 }
+
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const tryGit = (cwd, ...args) => {
+  try {
+    return git(cwd, ...args);
+  } catch {
+    return null;
+  }
+};
 
 function alive(pid) {
   try {
@@ -563,7 +572,7 @@ function protocolText(p, as, m, swarm, roster) {
   const b = tilde(binPath(p, as));
   const others = Object.entries(roster.members).filter(([n, x]) => n !== as && !x.killed && x.role !== 'monitor').map(([n, x]) => `${n} (${x.role})`).join(', ');
   const ws = m.workspace === 'branch'
-    ? 'You run in your own git worktree. Commit your work there before you post [done], and name the branch and commit in the post; the coordinator lands it.'
+    ? 'You run in your own git worktree on your own branch. Touch only your slice\'s files so it merges cleanly. Commit your work there before you post [done], and name the branch and commit in the post; the coordinator merges it with land. If you are asked to resolve a conflict, merge the named branch into yours, resolve, commit and post [done] again.'
     : 'You share the working copy with other members. Touch only the files your brief gives you. Do not commit unless your brief says so.';
   const roleRule = m.role === 'verifier'
     ? '\n- You are a verifier: read diffs, run the checks, and report findings to the author by #seq. Never fix anything yourself.'
@@ -600,13 +609,23 @@ async function cmdJoin(p, as) {
   const head = board.at(-1)?.seq ?? 0;
   const brief = board.find((x) => x.seq === m.brief_seq);
   console.log(protocolText(p, as, m, swarm, roster));
+  // A branch member records where it works, so land can merge it later. If the worktree isolation did not
+  // happen, it would edit the shared copy, so it is told to stop instead.
+  const ws = {};
+  if (m.workspace === 'branch') {
+    const wt = tryGit(process.cwd(), 'rev-parse', '--show-toplevel');
+    const branch = wt && tryGit(wt, 'symbolic-ref', '--short', 'HEAD');
+    const shared = !!wt && wt === tryGit(swarm.cwd, 'rev-parse', '--show-toplevel');
+    if (wt && branch && !shared) Object.assign(ws, { worktree: wt, branch });
+    else console.log(`\nSTOP: your workspace is branch, but you are ${shared ? 'in the shared working copy' : !wt ? 'not in a git repository' : 'on a detached HEAD'} (${process.cwd()}). Do not edit anything. Post: @${m.owner || 'coordinator'} [blocked] no worktree of my own, then run wait.`);
+  }
   if (prev) {
     // A replacement instance (model switch or revival after a crash) resumes from the old cursor.
     // The old instance's background wait may still run: it would block the new wait and swallow its next mention.
     const w = prev.wait_pid;
     const cmd = procCmd(w);
     if (w !== process.pid && cmd.includes('swarm.mjs') && cmd.includes(`--swarm ${p.id} --as ${as} `) && /\swait\b/.test(cmd)) await stopPid(w);
-    touch(p, as, { idle_waits: 0, wait_pid: null, activity: 'rejoined' });
+    touch(p, as, { idle_waits: 0, wait_pid: null, activity: 'rejoined', ...ws });
     console.log(`\nYou are a fresh instance of ${as} replacing an earlier one; its conversation is gone.
 Your earlier posts: ${tilde(binPath(p, as))} read --by ${as} --all
 Your brief was #${m.brief_seq}. Your cursor is #${prev.last_read_seq ?? 0}; run read to see what you have not read yet.`);
@@ -614,7 +633,7 @@ Your brief was #${m.brief_seq}. Your cursor is #${prev.last_read_seq ?? 0}; run 
     return;
   }
   const later = board.filter((x) => x.seq > (m.brief_seq ?? head) && x.agent !== as && x.to?.includes(as));
-  setState(p, as, { phase: 'working', last_read_seq: head, joined_at: now(), idle_waits: 0, activity: 'reading the brief' });
+  setState(p, as, { phase: 'working', last_read_seq: head, joined_at: now(), idle_waits: 0, activity: 'reading the brief', ...ws });
   console.log(`\nYour brief:\n${brief ? fmt(brief) : '(missing; ask @coordinator)'}`);
   if (later.length) console.log(`\nPosts for you since the brief:\n${later.map((x) => fmt(x)).join('\n')}`);
   console.log(`\nStart now. Your cursor is #${head}.`);
@@ -749,7 +768,7 @@ const needsRevive = (m) => m.role !== 'monitor' && m.role !== 'coordinator' && (
 function cmdStatus(p, as, quiet = false) {
   if (!quiet) requireMember(p, as);
   const { swarm, members, board } = snapshot(p);
-  const rows = members.map((m) => [m.name, m.role, m.status, m.model, m.workspace, `${m.posts}p`, `${m.unread} unread`, m.pending.length ? `mentions #${m.pending.join(',#')}` : '', m.activity]);
+  const rows = members.map((m) => [m.name, m.role, m.status, m.model, m.branch ? `branch ${m.branch}` : m.workspace, `${m.posts}p`, `${m.unread} unread`, m.pending.length ? `mentions #${m.pending.join(',#')}` : '', m.activity]);
   const w = rows[0].map((_, i) => Math.max(...rows.map((r) => String(r[i]).length)));
   console.log(`swarm "${swarm.title}" ${swarm.done ? '(finished)' : '(active)'}, head #${board.at(-1)?.seq ?? 0}, last post ${board.length ? ago(board.at(-1).time) : 'never'}`);
   for (const r of rows) console.log(r.map((c, i) => String(c).padEnd(w[i])).join('  ').trimEnd());
@@ -854,6 +873,71 @@ async function cmdChannel(p, as, o) {
   });
   touch(p, as);
   console.log(out);
+}
+
+// Merges each branch member's committed work into the branch checked out at the swarm's cwd, one
+// --no-ff merge per member in add order. A conflict is aborted and reported, so the repository is never
+// left mid-merge; the member resolves it in its own worktree and land runs again.
+function cmdLand(p, as, o) {
+  requireMember(p, as);
+  if (as !== 'coordinator') fail('only the coordinator can land branches');
+  const swarm = loadSwarm(p);
+  const repo = tryGit(swarm.cwd, 'rev-parse', '--show-toplevel');
+  if (!repo) fail(`${swarm.cwd} is not a git repository, so there is nothing to land into`);
+  const target = tryGit(repo, 'symbolic-ref', '--short', 'HEAD') || 'HEAD';
+  const dry = !!o['dry-run'];
+  if (!dry && git(repo, 'status', '--porcelain', '--untracked-files=no')) fail(`${repo} has uncommitted changes; commit or stash them, then land again`);
+  const want = typeof o.name === 'string' ? o.name.split(',').map((n) => n.trim()).filter(Boolean) : null;
+  const roster = readJSON(p.members);
+  const members = Object.entries(roster.members).sort((a, b) => (a[1].created_at || 0) - (b[1].created_at || 0));
+  const rows = [];
+  const done = { merged: [], conflict: [], skipped: [] };
+  for (const [n, m] of members) {
+    if (want ? !want.includes(n) : m.workspace !== 'branch') continue;
+    const st = getState(p, n);
+    const br = st?.branch;
+    const skip = (why) => (rows.push(`${n}: ${why}`), done.skipped.push(n));
+    if (!br) {
+      skip('no branch recorded (it has not joined from its own worktree)');
+      continue;
+    }
+    if (!tryGit(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${br}`)) {
+      skip(`branch ${br} not found`);
+      continue;
+    }
+    if (st.worktree && fs.existsSync(st.worktree) && tryGit(st.worktree, 'status', '--porcelain', '--untracked-files=no')) {
+      skip(`uncommitted changes in ${st.worktree}; ask @${n} to commit, then land again`);
+      continue;
+    }
+    const ahead = +git(repo, 'rev-list', '--count', `HEAD..refs/heads/${br}`);
+    if (!ahead) {
+      rows.push(`${n}: ${br} has nothing new for ${target}`);
+      continue;
+    }
+    if (dry) {
+      rows.push(`${n}: would merge ${br} (${ahead} commit${ahead === 1 ? '' : 's'})`);
+      continue;
+    }
+    try {
+      git(repo, 'merge', '--no-ff', '--no-edit', '-m', `Land ${n} (${br}) from swarm "${swarm.title}"`, `refs/heads/${br}`);
+      rows.push(`${n}: merged ${br} (${ahead} commit${ahead === 1 ? '' : 's'})`);
+      done.merged.push(n);
+    } catch (e) {
+      const files = (tryGit(repo, 'diff', '--name-only', '--diff-filter=U') || '').split('\n').filter(Boolean);
+      tryGit(repo, 'merge', '--abort');
+      done.conflict.push(n);
+      rows.push(files.length
+        ? `${n}: conflicts with ${target} in ${files.join(', ')}; merge aborted. Ask @${n} to run \`git merge ${target}\` in its worktree, resolve, commit and post [done], then land again`
+        : `${n}: merge of ${br} failed: ${String(e.stderr || e.message).trim().split('\n')[0]}`);
+    }
+  }
+  touch(p, as);
+  console.log(rows.join('\n') || '(no branch members to land)');
+  if (dry || !(done.merged.length + done.conflict.length + done.skipped.length)) return;
+  // Names without @, so the record on the board wakes nobody.
+  const list = (k) => done[k].join(', ') || 'none';
+  post(p, 'coordinator', `Landed into ${target}: merged ${list('merged')}; conflicts ${list('conflict')}; skipped ${list('skipped')}.`, 'main', {}, { unlimited: true });
+  if (done.merged.length) console.log(`\nNext: run the project's checks in ${repo} (or have a verifier do it) before you post [done].`);
 }
 
 function cmdAct(p, as, o) {
@@ -1116,6 +1200,7 @@ const HELP = `usage: swarm.mjs <command> [--swarm ID --as NAME] ...
   add --name N [--role worker|verifier] [--model M] [--workspace inherit|branch] [--wake mentions|any] [--channels a,b] [--fork] <<brief
   join | post TEXT [--channel c] | read [...] | wait [--since N] [--any] [--timeout S, 0 = forever]
   status | act TEXT | kill --name N | model --name N --model M | title TEXT
+  land [--name a,b] [--dry-run]   coordinator: merge branch members' commits into the swarm's checkout
   channel create|subscribe|unsubscribe|archive NAME [--name member] | channel list
   serve [--port P]                run the UI server and stall monitor in the foreground`;
 
@@ -1130,7 +1215,7 @@ async function main() {
   const p = paths(o.swarm);
   loadSwarm(p);
   const as = typeof o.as === 'string' ? o.as : '';
-  const table = { add: cmdAdd, join: cmdJoin, post: cmdPost, read: cmdRead, wait: cmdWait, status: cmdStatus, kill: cmdKill, model: cmdModel, title: cmdTitle, channel: cmdChannel, act: cmdAct };
+  const table = { add: cmdAdd, join: cmdJoin, post: cmdPost, read: cmdRead, wait: cmdWait, status: cmdStatus, kill: cmdKill, model: cmdModel, title: cmdTitle, channel: cmdChannel, act: cmdAct, land: cmdLand };
   if (!table[cmd]) fail(`unknown command ${cmd}\n${HELP}`);
   return table[cmd](p, as, o);
 }
