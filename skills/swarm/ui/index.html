@@ -98,6 +98,8 @@ h2 { font-size: 13px; font-weight: 600; margin: 20px 0 8px; color: var(--muted);
 .linkbtn { background: none; border: 0; color: var(--primary); padding: 0; font-size: 12px; }
 .askbar { margin-top: 8px; border: 1px solid var(--primary); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
 .askbar > b { color: var(--primary); margin-right: 8px; }
+.askbar.done { border-color: var(--success); }
+.askbar.done > b { color: var(--success); }
 .askbar .ask { margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .divider { display: flex; align-items: center; gap: 8px; color: var(--primary); font-size: 12px; margin: 8px 0; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--primary); opacity: .5; }
@@ -119,6 +121,7 @@ h2 { font-size: 13px; font-weight: 600; margin: 20px 0 8px; color: var(--muted);
 .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; border: 2px solid var(--success); }
 .dot.working, .dot.starting { background: var(--success); }
 .dot.quiet { border-color: var(--warning); background: var(--warning); }
+.dot.finished { border-color: var(--success); background: var(--success); opacity: .6; }
 .dot.stopped, .dot.killed { border-color: var(--muted); background: var(--muted); opacity: .5; }
 .stat { font-size: 12px; color: var(--muted); text-align: right; white-space: nowrap; }
 
@@ -368,17 +371,35 @@ function render(newPosts = false) {
 function renderStatus() {
   const ms = S.data.members.filter((m) => m.role !== 'monitor');
   const count = (...st) => ms.filter((m) => st.includes(m.status)).length;
-  const last = S.msgs.at(-1);
+  const last = S.msgs.at(-1), report = doneReport();
+  if (report) return void ($('#statusline').textContent = [`finished ${ago(report.time)}`, `final report #${report.seq}`, 'you are user'].join(' · '));
   $('#statusline').textContent = [`${count('working', 'starting', 'quiet')} active`, `${count('waiting', 'stopped')} waiting`, `${count('killed')} killed`, last ? `last post ${ago(last.time)}` : 'no posts yet', 'you are user'].join(' · ');
 }
 
 // Waiting on you: shown on every tab and in the tab title, so it is seen from another tab or device.
 // Browser notifications need a secure context (127.0.0.1 is one; a LAN address is not).
 const canNotify = window.isSecureContext && 'Notification' in window;
+// The coordinator's [done] post is the final report; done_seq names it, the summary covers an unloaded window.
+function doneReport() {
+  const d = S.data;
+  if (!d.swarm.done) return null;
+  const c = sum().last.coordinator;
+  return S.msgs.find((x) => x.seq === d.swarm.done_seq) || (c && { ...c, agent: 'coordinator' }) || null;
+}
 function renderAsks() {
-  const d = S.data, asks = d.swarm.done ? [] : sum().asks || [];
-  document.title = `${asks.length ? `(${asks.length}) ` : ''}${d.title || d.swarm.title} · Swarm`;
+  const d = S.data, asks = d.swarm.done ? [] : sum().asks || [], report = doneReport();
+  document.title = `${report ? '✓ ' : asks.length ? `(${asks.length}) ` : ''}${d.title || d.swarm.title} · Swarm`;
   const bar = $('#askbar');
+  bar.classList.toggle('done', !!report);
+  if (report) {
+    bar.hidden = false;
+    bar.innerHTML = `<b>Finished, ready for you</b><div class="ask"><button class="pill" data-seq="${report.seq}">#${report.seq}</button> final report: ${esc(report.text.replace(/^\s*\[done\]\s*/i, '').split('\n')[0].slice(0, 160))}</div>`;
+    if (report.seq > store.get(`swarm-done-${id}`, 0)) {
+      store.set(`swarm-done-${id}`, report.seq);
+      if (canNotify && Notification.permission === 'granted' && document.hidden) new Notification(`${d.title || d.swarm.title} is finished`, { body: report.text.slice(0, 140), tag: `swarm-${id}` });
+    }
+    return;
+  }
   bar.hidden = !asks.length;
   bar.innerHTML = !asks.length ? '' : `<b>Waiting on you</b>${canNotify && Notification.permission === 'default' ? '<button class="linkbtn" id="alerts">Turn on alerts</button>' : ''}`
     + asks.map((a) => `<div class="ask"><button class="pill" data-seq="${a.seq}">#${a.seq}</button> ${esc(a.agent)}: ${esc(a.text.split('\n')[0].slice(0, 160))}${token ? ` <button class="linkbtn" data-reply="${esc(a.agent)}">Reply</button>` : ''}</div>`).join('');
@@ -458,7 +479,7 @@ function fillFilters() {
 }
 
 function statusText(m) {
-  return { working: 'working', starting: 'starting', quiet: 'quiet 15m+', waiting: 'waiting', stopped: 'stopped', killed: 'killed' }[m.status] || m.status;
+  return { finished: 'finished', working: 'working', starting: 'starting', quiet: 'quiet 15m+', waiting: 'waiting', stopped: 'stopped', killed: 'killed' }[m.status] || m.status;
 }
 function renderMembers() {
   const ms = S.data.members.slice();
@@ -466,6 +487,7 @@ function renderMembers() {
   const groups = [
     ['Active', ms.filter((m) => ['working', 'starting', 'quiet'].includes(m.status))],
     ['Standing by', ms.filter((m) => ['waiting', 'stopped'].includes(m.status))],
+    ['Finished', ms.filter((m) => m.status === 'finished')],
     ['Retired', ms.filter((m) => m.status === 'killed')],
   ];
   let html = '';
@@ -478,7 +500,7 @@ function renderMembers() {
       html += `<div class="mrow" data-testid="member">${beeHTML(m)}<div class="info"><div class="line1"><b>${esc(m.name)}</b><span class="chip">${esc(m.role)}</span>${m.owner && m.owner !== 'coordinator' ? `<span class="muted small">helper of ${esc(m.owner)}</span>` : ''}</div>
         <div class="facts">${esc(m.model)} · wakes on ${esc(m.wake_mode)} · ${esc(m.branch ? `branch ${m.branch}` : m.workspace)}${m.channels.length ? ' · ' + m.channels.map((c) => '#' + esc(c)).join(' ') : ''}</div>
         <div class="activity${act ? ' live' : ''}">${esc(m.activity || (m.status === 'starting' ? 'spawning' : ''))}</div></div>
-        <div class="stat"><div style="display:flex;gap:6px;align-items:center;justify-content:flex-end"><span class="dot ${m.status}"></span>${statusText(m)}</div>${m.posts} posts · ${m.unread} unread${m.pending.length ? `<br><span style="color:var(--primary)">mentioned #${m.pending.at(-1)}</span>` : ''}</div></div>`;
+        <div class="stat"><div style="display:flex;gap:6px;align-items:center;justify-content:flex-end"><span class="dot ${m.status}"></span>${statusText(m)}</div>${m.posts} posts · ${m.unread} unread${m.pending.length && m.status !== 'finished' ? `<br><span style="color:var(--primary)">mentioned #${m.pending.at(-1)}</span>` : ''}</div></div>`;
     }
   }
   $('#tab-members').innerHTML = html;
@@ -499,6 +521,7 @@ function doneSet() {
 function threadState(names) {
   const bn = byName(), ms = names.map((n) => bn[n]).filter(Boolean), done = doneSet();
   if (!ms.length) return 'queued';
+  if (S.data.swarm.done) return 'done';
   const lastPosts = ms.map((m) => sum().last[m.name]).filter(Boolean);
   if (ms.some((m) => (sum().asks || []).some((a) => a.agent === m.name))) return 'needs you';
   if (ms.every((m) => done.has(m.name) || m.status === 'killed')) return S.data.swarm.done ? 'done' : 'waiting on @coordinator';
@@ -520,7 +543,7 @@ function renderOverview() {
     ? planThreads.map((t) => ({ title: String(t.title || t.id || 'thread'), goal: String(t.goal || ''), names: listOf(t.members ?? t.tasks) }))
     : workers.map((m) => ({ title: m.name, goal: String(plan.tasks?.[m.name] || briefOf(m.name)), names: [m.name] }));
   threads = threads.map((t) => ({ ...t, state: threadState(t.names) })).sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state));
-  const finished = workers.filter((m) => done.has(m.name) || m.status === 'killed').length;
+  const finished = workers.filter((m) => done.has(m.name) || ['killed', 'finished'].includes(m.status)).length;
   const pct = workers.length ? Math.round((finished / workers.length) * 100) : 0;
   const working = d.members.filter((m) => m.status === 'working');
   const last = S.msgs.at(-1);

@@ -275,8 +275,10 @@ function post(p, as, text, channel = 'main', extra = {}, opts = {}) {
   });
 }
 
-function memberStatus(m, s, t = now(), joinFrom = m.created_at) {
+function memberStatus(m, s, t = now(), joinFrom = m.created_at, done = false) {
   if (m.killed) return 'killed';
+  // After the coordinator's [done] nobody has work left; a heartbeat still ticking is not "working".
+  if (done) return 'finished';
   // No state file means its Agent never ran join; after JOIN_MS it is treated as stopped so the monitor reports it.
   // The clock runs from the owner's latest add still waiting to join: spawns follow a whole batch of adds.
   if (!s) return t - (joinFrom || 0) > JOIN_MS ? 'stopped' : 'starting';
@@ -310,11 +312,12 @@ function snapshot(p) {
       unread++;
       if (x.to?.includes(name)) pending.push(x.seq);
     }
+    const status = memberStatus(m, s, t, batch[m.owner], !!swarm.done);
     return {
       name, role: m.role, owner: m.owner, model: m.model, workspace: m.workspace, wake_mode: m.wake_mode,
       channels: m.channels || [], killed: !!m.killed, created_at: m.created_at, brief_seq: m.brief_seq,
-      status: memberStatus(m, s, t, batch[m.owner]), cursor, unread, pending, posts, last_post: lastPost,
-      activity: s?.activity || '', activity_at: s?.activity_at || 0, branch: s?.branch || null,
+      status, cursor, unread, pending, posts, last_post: lastPost,
+      activity: status === 'finished' ? 'finished' : s?.activity || '', activity_at: s?.activity_at || 0, branch: s?.branch || null,
     };
   });
   return { swarm, roster, board, members };
