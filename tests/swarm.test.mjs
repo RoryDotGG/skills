@@ -27,9 +27,9 @@ function newRoot() {
   roots.push(r);
   return r;
 }
-function run(root, args, { input } = {}) {
+function run(root, args, { input, cwd } = {}) {
   try {
-    const out = execFileSync(process.execPath, [CLI, ...args], { env: { ...process.env, SWARM_ROOT: root }, input: input ?? '', encoding: 'utf8' });
+    const out = execFileSync(process.execPath, [CLI, ...args], { cwd, env: { ...process.env, SWARM_ROOT: root }, input: input ?? '', encoding: 'utf8' });
     return { code: 0, out };
   } catch (e) {
     return { code: e.status, out: `${e.stdout}${e.stderr}` };
@@ -40,8 +40,8 @@ function runAsync(root, args) {
     execFile(process.execPath, [CLI, ...args], { env: { ...process.env, SWARM_ROOT: root } }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr }));
   });
 }
-function start(root) {
-  const r = run(root, ['start', '--title', 'test']);
+function start(root, extra = []) {
+  const r = run(root, ['start', '--title', 'test', ...extra]);
   assert.equal(r.code, 0, r.out);
   const server = JSON.parse(fs.readFileSync(path.join(root, 'server.json'), 'utf8'));
   servers.push(server.pid);
@@ -420,4 +420,64 @@ test('the monitor nudges every stopped member exactly once, past the post rate l
   assert.ok(nudges().some((l) => l.includes('"to":["w1"]') && l.includes('@w1 [nudge] hlp')));
   await new Promise((r) => setTimeout(r, 11000)); // one more monitor tick must not repeat them
   assert.equal(nudges().length, 9);
+});
+
+test('land merges branch members into the checkout and stops cleanly on a conflict', () => {
+  Object.assign(process.env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' });
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' }).trim();
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-repo-'));
+  roots.push(repo);
+  g(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'base\n');
+  g(repo, 'add', '.');
+  g(repo, 'commit', '-qm', 'base');
+  const T = start(newRoot(), ['--cwd', repo]);
+  const Cl = T.as('coordinator');
+  const wt = {};
+  for (const n of ['w1', 'w2', 'w3', 'w4', 'sh']) assert.equal(Cl(['add', '--name', n, '--workspace', 'branch', '--brief', 'x']).code, 0);
+  for (const n of ['w1', 'w2', 'w3', 'w4']) {
+    wt[n] = `${repo}-wt-${n}`;
+    roots.push(wt[n]);
+    g(repo, 'worktree', 'add', '-q', '-b', n, wt[n]);
+    assert.doesNotMatch(T.as(n)(['join'], { cwd: wt[n] }).out, /STOP/);
+  }
+  assert.match(T.as('sh')(['join'], { cwd: repo }).out, /STOP: .*shared working copy/);
+  const commit = (n, file, text) => {
+    fs.writeFileSync(path.join(wt[n], file), text);
+    g(wt[n], 'add', '.');
+    g(wt[n], 'commit', '-qm', `${n} work`);
+  };
+  commit('w1', 'a.txt', 'new\n');
+  commit('w2', 'f.txt', 'two\n');
+  commit('w3', 'f.txt', 'three\n');
+  commit('w4', 'b.txt', 'four\n');
+  fs.writeFileSync(path.join(wt.w4, 'b.txt'), 'four, still editing\n');
+  assert.match(Cl(['status']).out, /branch w1/);
+
+  assert.notEqual(T.as('w1')(['land']).code, 0);
+  const head = g(repo, 'rev-parse', 'HEAD');
+  assert.match(Cl(['land', '--dry-run']).out, /w1: would merge w1 \(1 commit\)/);
+  assert.equal(g(repo, 'rev-parse', 'HEAD'), head);
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'dirty\n');
+  assert.match(Cl(['land']).out, /uncommitted changes/);
+  g(repo, 'checkout', '--', 'f.txt');
+
+  const out = Cl(['land']).out;
+  assert.match(out, /w1: merged w1/);
+  assert.match(out, /w2: merged w2/);
+  assert.match(out, /w3: conflicts with main in f\.txt; merge aborted/);
+  assert.match(out, /w4: uncommitted changes/);
+  assert.match(out, /sh: no branch recorded/);
+  assert.equal(g(repo, 'status', '--porcelain'), '');
+  assert.equal(fs.readFileSync(path.join(repo, 'f.txt'), 'utf8'), 'two\n');
+  assert.ok(fs.existsSync(path.join(repo, 'a.txt')));
+  const rec = T.board().at(-1);
+  assert.match(rec.text, /^Landed into main: merged w1, w2; conflicts w3; skipped w4, sh\.$/);
+  assert.deepEqual(rec.to, []);
+
+  // The author resolves in its own worktree; the next land takes it and skips what is already in.
+  g(wt.w3, 'merge', '-q', 'main', '-X', 'theirs');
+  const again = Cl(['land', '--name', 'w1,w3']).out;
+  assert.match(again, /w1: w1 has nothing new/);
+  assert.match(again, /w3: merged w3/);
 });
