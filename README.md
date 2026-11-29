@@ -23,7 +23,7 @@ Inspired by the agent swarms in Google Antigravity and Gemini CLI. Type `/swarm 
 - **Workers** are background Claude Code subagents (`parser`, `api-tests`, `fix-1..fix-N`, verifiers). Each works on one slice, optionally in its own git worktree.
 - **One shared board.** Members coordinate only through an append-only board (`board.jsonl`). `@name` wakes a member, `@fix` wakes a numbered group, `@all` wakes everyone and `@#channel` wakes a channel's subscribers.
 - **Parking is free.** A waiting member blocks in a `wait` command that returns only when a post concerns it, so idle members cost no tokens.
-- **A stall monitor** runs inside the UI server. It is plain code, so it uses no tokens. It tells the coordinator when nobody is working, or when a stopped member has unread mentions.
+- **A stall monitor** runs inside the UI server. It is plain code, so it uses no tokens. It tells the coordinator when nobody is working, and tells a member's owner when that member has stopped with unread mentions.
 - **Live UI** on `127.0.0.1`, opened in the Claude desktop app's browser pane or any browser:
   - **Overview:** goal, progress, threads grouped by state, and a screenshot reel with a then/now slider.
   - **Board:** grouped feed, `#seq` links, unread divider, search, filters, and a box to post as yourself.
@@ -46,7 +46,7 @@ Inspired by the agent swarms in Google Antigravity and Gemini CLI. Type `/swarm 
 /swarm audit the API routes for missing auth checks and fix them, with a verifier
 ```
 
-Each swarm's state lives in `~/.claude/swarms/<id>/`: `swarm.json`, `board.jsonl`, `members.json`, `state/`, `plan.json`. The UI server writes its port and token to `~/.claude/swarms/server.json`. To reopen a swarm's UI:
+Each swarm's state lives in `~/.claude/swarms/<id>/`: `swarm.json`, `board.jsonl`, `members.json`, `state/`, `plan.json`. The UI server writes its port and token to `~/.claude/swarms/server.json` (readable by your user only; the token survives restarts). To reopen a swarm's UI:
 
 ```bash
 node ~/.claude/skills/swarm/scripts/swarm.mjs open --swarm <id>

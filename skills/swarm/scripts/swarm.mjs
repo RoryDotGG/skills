@@ -12,10 +12,11 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = process.env.SWARM_ROOT || path.join(os.homedir(), '.claude', 'swarms');
+// Resolved: bin wrappers bake ROOT in and run from any directory.
+const ROOT = path.resolve(process.env.SWARM_ROOT || path.join(os.homedir(), '.claude', 'swarms'));
 const SELF = fileURLToPath(import.meta.url);
 const UI = path.join(path.dirname(SELF), '..', 'ui', 'index.html');
 const SERVER_FILE = path.join(ROOT, 'server.json');
@@ -24,12 +25,24 @@ const RESERVED = new Set(['all', 'coordinator', 'monitor', 'user', 'main']);
 // A mention must start a word: "a/@b", "x@y.z" and "@2x" paths are not mentions.
 const MENTION_RE = /(?:^|[^A-Za-z0-9_@#./-])@(#?[A-Za-z][A-Za-z0-9-]*)/g;
 const ROLES = ['worker', 'verifier'];
-const JOIN_MS = 2 * 60000; // an added member with no join after this is reported as stopped
+const MODELS = ['inherit', 'opus', 'sonnet', 'haiku', 'fable'];
+// An added member with no join this long after its owner's latest add is reported as stopped.
+const JOIN_MS = 3 * 60000;
 const WAIT_DEFAULT_S = 570; // fits under the Bash tool's 600000 ms ceiling
 const IDLE_LIMIT = 3; // consecutive empty waits before a worker is told to stop (~28 min)
 const HB_FRESH_MS = 20000;
 const QUIET_MS = 15 * 60000;
 const DEFAULT_PORT = 47231;
+// Code version of this install: ensureServer replaces a running server whose code differs.
+const VERSION = (() => {
+  const h = crypto.createHash('sha1');
+  for (const f of [SELF, UI]) {
+    try {
+      h.update(fs.readFileSync(f));
+    } catch {}
+  }
+  return h.digest('hex').slice(0, 12);
+})();
 
 const now = () => Date.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -73,9 +86,9 @@ const readJSON = (f, d = null) => {
     return d;
   }
 };
-function writeJSON(f, v) {
+function writeJSON(f, v, mode = 0o644) {
   const t = `${f}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  fs.writeFileSync(t, JSON.stringify(v, null, 2));
+  fs.writeFileSync(t, JSON.stringify(v, null, 2), { mode });
   fs.renameSync(t, f);
 }
 
@@ -98,6 +111,22 @@ function unlock(dir, owner) {
     fs.rmdirSync(dir);
   } catch {}
 }
+// One stealer at a time, re-checking under the steal mutex: two waiters that both judged the same
+// lock stale can no longer have the second one remove the fresh lock the first one's peer just took.
+function steal(dir) {
+  const m = `${dir}.steal`;
+  try {
+    fs.mkdirSync(m);
+  } catch (e) {
+    if (e.code === 'EEXIST' && now() - fs.statSync(m).mtimeMs > 30000) fs.rmdirSync(m); // a stealer crashed
+    return;
+  }
+  try {
+    if (now() - fs.statSync(dir).mtimeMs > 10000) unlock(dir, lockOwner(dir));
+  } finally {
+    fs.rmdirSync(m);
+  }
+}
 function lock(dir, what = 'lock') {
   const me = `${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
   for (let i = 0; ; i++) {
@@ -108,8 +137,7 @@ function lock(dir, what = 'lock') {
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
       try {
-        const stale = lockOwner(dir);
-        if (now() - fs.statSync(dir).mtimeMs > 10000) unlock(dir, stale);
+        if (now() - fs.statSync(dir).mtimeMs > 10000) steal(dir);
       } catch {}
       if (i > 2000) fail(`${what} busy: ${dir}`);
       sleepSync(5 + Math.random() * 10);
@@ -126,13 +154,15 @@ function withLock(dir, fn, what) {
 }
 const own = (o, k) => (o && Object.hasOwn(o, k) ? o[k] : undefined);
 
-function readBoard(p) {
-  let txt;
+const boardText = (p) => {
   try {
-    txt = fs.readFileSync(p.board, 'utf8');
+    return fs.readFileSync(p.board, 'utf8');
   } catch {
-    return [];
+    return '';
   }
+};
+const readBoard = (p) => parseBoard(boardText(p));
+function parseBoard(txt) {
   const out = [];
   for (const line of txt.split('\n')) {
     if (!line) continue;
@@ -167,8 +197,18 @@ function canSee(roster, name, channel) {
   return seesAll(m) || !!m?.channels?.includes(channel);
 }
 
-// Text inside `code` or ``` fences is quoted, not spoken: mentions there wake nobody.
-const spoken = (text) => text.replace(/```[\s\S]*?(?:```|$)/g, ' ').replace(/`[^`\n]*`/g, ' ');
+// Text inside `code`, ``code`` or ``` / ~~~ fences is quoted, not spoken: mentions there wake nobody.
+// The UI's fmtText holds back the same spans, so what it highlights is what wakes.
+const FENCE_RE = /(`{3,}|~{3,})[\s\S]*?(?:\1|$)/g;
+const SPAN_RE = /(`+)(?!`)[\s\S]*?[^`]\1(?!`)/g;
+const spoken = (text) => text.replace(FENCE_RE, ' ').replace(SPAN_RE, ' ');
+
+// The nearest live member up the owner chain: helpers of a killed member report to its owner.
+function liveOwner(roster, name) {
+  let o = own(roster.members, name)?.owner || 'coordinator';
+  for (let i = 0; i < 32 && o !== 'coordinator' && own(roster.members, o)?.killed !== false; i++) o = own(roster.members, o)?.owner || 'coordinator';
+  return own(roster.members, o)?.killed === false ? o : 'coordinator';
+}
 
 function resolveMentions(text, roster, channel = 'main') {
   // Group wakes (@all, @#channel, @prefix) never include the monitor; it is only reached by name.
@@ -189,9 +229,10 @@ function resolveMentions(text, roster, channel = 'main') {
       for (const n of live) if (roster.members[n].channels?.includes(ch)) to.add(n);
     } else if (t === 'user') to.add(t);
     else if (m) {
-      if (m.killed) continue;
-      if (canSee(roster, t, channel)) to.add(t);
-      else unseen.add(t);
+      // A killed member's mail goes to whoever now owns its work, so "@owner [done]" from an orphaned helper still lands.
+      const n = m.killed ? liveOwner(roster, t) : t;
+      if (canSee(roster, n, channel)) to.add(n);
+      else unseen.add(n);
     } else for (const n of live) if (n.startsWith(`${t}-`) && /^\d+$/.test(n.slice(t.length + 1))) to.add(n);
   }
   return { to: [...to], all, unseen: [...unseen] };
@@ -208,17 +249,21 @@ function post(p, as, text, channel = 'main', extra = {}, opts = {}) {
     if (channel !== 'main') {
       const ch = own(roster.channels, channel);
       if (!ch || ch.archived) fail(`no open channel #${channel}`);
+      if (as !== 'user' && !canSee(roster, as, channel)) fail(`you cannot see #${channel}, so you would never read the replies; subscribe first: channel subscribe ${channel}`);
     }
-    const board = readBoard(p);
+    const txt = boardText(p);
+    const board = parseBoard(txt);
     // The monitor and briefs are exempt: a burst of nudges or a batch of adds is legitimate.
     const recent = board.filter((m) => m.agent === as && m.kind !== 'brief' && now() - m.time < 10000);
     if (!opts.unlimited && as !== 'monitor' && recent.length >= 5) fail('posting too fast; slow down and retry');
     let { to, all, unseen } = opts.to ? { to: opts.to, all: false, unseen: [] } : resolveMentions(text, roster, channel);
     if (unseen.length) fail(`${unseen.map((n) => `@${n}`).join(' ')} cannot see #${channel}, so the mention would never reach them; post in main or subscribe them first`);
-    to = to.filter((n) => n !== as);
+    // The monitor never reads, so naming it reaches no one; a user post left with nobody goes to the coordinator.
+    to = to.filter((n) => n !== as && n !== 'monitor');
     if (as === 'user' && !to.length) to = ['coordinator'];
     const msg = { seq: (board.at(-1)?.seq ?? 0) + 1, agent: as, text, time: now(), channel, to, ...(all && { all }), ...extra };
-    fs.appendFileSync(p.board, `${JSON.stringify(msg)}\n`);
+    // A torn last line (a writer killed mid-append) must not swallow this post.
+    fs.appendFileSync(p.board, `${txt && !txt.endsWith('\n') ? '\n' : ''}${JSON.stringify(msg)}\n`);
     let reopened = false;
     if (as === 'coordinator') {
       const s = readJSON(p.swarm);
@@ -230,10 +275,11 @@ function post(p, as, text, channel = 'main', extra = {}, opts = {}) {
   });
 }
 
-function memberStatus(m, s, t = now()) {
+function memberStatus(m, s, t = now(), joinFrom = m.created_at) {
   if (m.killed) return 'killed';
   // No state file means its Agent never ran join; after JOIN_MS it is treated as stopped so the monitor reports it.
-  if (!s) return t - (m.created_at || 0) > JOIN_MS ? 'stopped' : 'starting';
+  // The clock runs from the owner's latest add still waiting to join: spawns follow a whole batch of adds.
+  if (!s) return t - (joinFrom || 0) > JOIN_MS ? 'stopped' : 'starting';
   if (s.phase === 'waiting') return t - s.hb < HB_FRESH_MS ? 'waiting' : 'stopped';
   if (s.phase === 'left') return 'stopped';
   return t - s.hb > QUIET_MS ? 'quiet' : 'working';
@@ -244,8 +290,11 @@ function snapshot(p) {
   const roster = readJSON(p.members);
   const board = readBoard(p);
   const t = now();
+  const states = Object.fromEntries(Object.keys(roster.members).map((n) => [n, getState(p, n)]));
+  const batch = {};
+  for (const [n, m] of Object.entries(roster.members)) if (!states[n] && !m.killed) batch[m.owner] = Math.max(batch[m.owner] || 0, m.created_at || 0);
   const members = Object.entries(roster.members).map(([name, m]) => {
-    const s = getState(p, name);
+    const s = states[name];
     const cursor = s?.last_read_seq ?? 0;
     let unread = 0;
     const pending = [];
@@ -264,7 +313,7 @@ function snapshot(p) {
     return {
       name, role: m.role, owner: m.owner, model: m.model, workspace: m.workspace, wake_mode: m.wake_mode,
       channels: m.channels || [], killed: !!m.killed, created_at: m.created_at, brief_seq: m.brief_seq,
-      status: memberStatus(m, s, t), cursor, unread, pending, posts, last_post: lastPost,
+      status: memberStatus(m, s, t, batch[m.owner]), cursor, unread, pending, posts, last_post: lastPost,
       activity: s?.activity || '', activity_at: s?.activity_at || 0,
     };
   });
@@ -290,8 +339,9 @@ function binPath(p, name) {
 function writeBin(p, name) {
   fs.mkdirSync(p.bin, { recursive: true });
   const f = binPath(p, name);
-  const root = process.env.SWARM_ROOT ? `SWARM_ROOT="${ROOT}" ` : '';
-  fs.writeFileSync(f, `#!/bin/sh\n${root}exec "${process.execPath}" "${SELF}" --swarm ${p.id} --as ${name} "$@"\n`, { mode: 0o755 });
+  const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`; // sh single quotes: nothing inside expands
+  const root = process.env.SWARM_ROOT ? `SWARM_ROOT=${q(ROOT)} ` : '';
+  fs.writeFileSync(f, `#!/bin/sh\n${root}exec ${q(process.execPath)} ${q(SELF)} --swarm ${p.id} --as ${name} "$@"\n`, { mode: 0o755 });
   return f;
 }
 
@@ -333,30 +383,76 @@ function alive(pid) {
 
 // ---------- server management ----------
 
+// Resolves to the server's {ok, pid, root, version}, or null when nothing (or something else) answers.
 function ping(port) {
   return new Promise((resolve) => {
-    const q = http.get({ host: '127.0.0.1', port, path: '/api/ping', timeout: 800 }, (res) => {
-      res.resume();
-      resolve(res.statusCode === 200);
+    const q = http.get({ host: '127.0.0.1', port, path: '/api/ping', timeout: 800, agent: false }, (res) => {
+      let b = '';
+      res.on('data', (c) => (b += c));
+      res.on('end', () => {
+        try {
+          resolve(res.statusCode === 200 ? JSON.parse(b) : null);
+        } catch {
+          resolve(null);
+        }
+      });
     });
-    q.on('error', () => resolve(false));
+    q.on('error', () => resolve(null));
     q.on('timeout', () => {
       q.destroy();
-      resolve(false);
+      resolve(null);
     });
   });
 }
 
+// The command line of a live pid, or '' (pids are reused, so a live pid alone proves nothing).
+function procCmd(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) return '';
+  try {
+    return execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+  } catch {
+    return '';
+  }
+}
+const isServer = (pid) => /swarm\.mjs['"]? serve\b/.test(procCmd(pid));
+async function stopPid(pid) {
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {}
+  for (let i = 0; i < 30 && alive(pid); i++) await sleep(100);
+  if (alive(pid)) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {}
+  }
+}
+
+// Only a server of this root, running this code, at the pid server.json names, is reused.
+const current = (s, info) => !!info && info.root === ROOT && info.version === VERSION && info.pid === s.pid;
+
 async function ensureServer() {
   const s = readJSON(SERVER_FILE);
-  if (s && (await ping(s.port))) return s;
+  if (s && current(s, await ping(s.port))) return s;
   fs.mkdirSync(ROOT, { recursive: true });
   // One starter at a time: concurrent start/open calls would otherwise each spawn a server and monitor.
   const lockDir = path.join(ROOT, '.server-lock');
   const me = lock(lockDir, 'server start lock');
   try {
     const again = readJSON(SERVER_FILE);
-    if (again && (await ping(again.port))) return again;
+    if (again) {
+      let info = await ping(again.port);
+      // A live server can be briefly deaf (a stale board lock blocks it for up to 10s), so give it
+      // time before calling it hung; starting a twin would leave two monitors on one root.
+      for (let i = 0; !info && isServer(again.pid) && i < 15; i++) {
+        await sleep(1000);
+        info = await ping(again.port);
+      }
+      if (current(again, info)) return again;
+      // Ours but hung, or ours running older code (older servers answer a bare {ok}): replace it.
+      // A server of another root answering on that port is left alone.
+      const foreign = info?.root && (info.root !== ROOT || info.pid !== again.pid);
+      if (isServer(again.pid) && !foreign) await stopPid(again.pid);
+    }
     const logFile = path.join(ROOT, 'server.log');
     const log = fs.openSync(logFile, 'a');
     const child = spawn(process.execPath, [SELF, 'serve'], { detached: true, stdio: ['ignore', log, log], env: process.env });
@@ -364,7 +460,7 @@ async function ensureServer() {
     for (let i = 0; i < 60; i++) {
       await sleep(100);
       const n = readJSON(SERVER_FILE);
-      if (n && n.pid === child.pid && (await ping(n.port))) return n;
+      if (n && n.pid === child.pid && current(n, await ping(n.port))) return n;
     }
     fail(`UI server did not start; see ${logFile}`);
   } finally {
@@ -416,7 +512,8 @@ async function cmdAdd(p, as, o) {
   if (!['mentions', 'any'].includes(wake)) fail('wake must be mentions or any');
   const channels = typeof o.channels === 'string' ? o.channels.split(',').map((c) => c.trim()).filter(Boolean) : [];
   for (const c of channels) if (!own(roster.channels, c) || roster.channels[c].archived) fail(`no open channel #${c}; create it first`);
-  const model = typeof o.model === 'string' ? o.model : 'inherit';
+  const model = o.model === undefined ? 'inherit' : String(o.model);
+  if (!MODELS.includes(model)) fail(`model must be one of ${MODELS.join(', ')}`);
   withLock(p.lock, () => {
     const r = readJSON(p.members);
     if (own(r.members, name)) fail(`"${name}" already exists`);
@@ -452,6 +549,7 @@ async function cmdAdd(p, as, o) {
     ...(workspace === 'branch' ? ['isolation: "worktree"'] : []),
     'run_in_background: true',
   ];
+  if (msg.reopened) console.log('This add reopened the finished swarm (the monitor is active again; post [done] to finish).');
   console.log(`Added ${name} (${role}, workspace ${workspace}); brief posted as #${msg.seq}.
 Spawn it now with the Agent tool (batch all spawns in one message):
   ${opts.join('\n  ')}
@@ -494,7 +592,7 @@ Rules:
 - Stop (end your turn with a one-line final report) only when wait or any command tells you to stop.`;
 }
 
-function cmdJoin(p, as) {
+async function cmdJoin(p, as) {
   const { roster, m } = requireMember(p, as);
   const swarm = loadSwarm(p);
   const board = readBoard(p);
@@ -504,7 +602,11 @@ function cmdJoin(p, as) {
   console.log(protocolText(p, as, m, swarm, roster));
   if (prev) {
     // A replacement instance (model switch or revival after a crash) resumes from the old cursor.
-    touch(p, as, { idle_waits: 0, activity: 'rejoined' });
+    // The old instance's background wait may still run: it would block the new wait and swallow its next mention.
+    const w = prev.wait_pid;
+    const cmd = procCmd(w);
+    if (w !== process.pid && cmd.includes('swarm.mjs') && cmd.includes(`--swarm ${p.id} --as ${as} `) && /\swait\b/.test(cmd)) await stopPid(w);
+    touch(p, as, { idle_waits: 0, wait_pid: null, activity: 'rejoined' });
     console.log(`\nYou are a fresh instance of ${as} replacing an earlier one; its conversation is gone.
 Your earlier posts: ${tilde(binPath(p, as))} read --by ${as} --all
 Your brief was #${m.brief_seq}. Your cursor is #${prev.last_read_seq ?? 0}; run read to see what you have not read yet.`);
@@ -552,7 +654,9 @@ function cmdRead(p, as, o) {
       // --since above the cursor skips (cursor, since]; only a gap-free, unfiltered read advances it.
       forward = !filteredView && since <= cursor;
     } else {
-      console.log(`(nothing unread after #${cursor}; last ${Math.min(20, posts.length)} posts)`);
+      console.log(filteredView
+        ? `(no matching posts after #${cursor}; last ${Math.min(20, posts.length)} matching posts; a plain read shows all unread)`
+        : `(nothing unread after #${cursor}; last ${Math.min(20, posts.length)} posts)`);
       posts = posts.slice(-20);
     }
   }
@@ -574,7 +678,8 @@ async function cmdWait(p, as, o) {
     console.log(`A wait for ${as} is already running (pid ${prev.wait_pid}). Do not start another; end your turn.`);
     return;
   }
-  let since = o.since !== undefined ? +o.since : (prev?.last_read_seq ?? 0);
+  const cursor = prev?.last_read_seq ?? 0;
+  const since = o.since !== undefined ? +o.since : cursor;
   const any = !!o.any || m.wake_mode === 'any';
   const timeout = o.timeout === undefined ? WAIT_DEFAULT_S : +o.timeout;
   const start = now();
@@ -604,8 +709,12 @@ async function cmdWait(p, as, o) {
       const lines = fresh.length > 40
         ? [...relevant.map((x) => fmt(x)), `(+${fresh.length - relevant.length} other posts; read --since ${since} to see them)`]
         : fresh.map((x) => fmt(x, rel.has(x.seq)));
-      setState(p, as, { phase: 'working', wait_pid: null, last_read_seq: fresh.at(-1).seq, idle_waits: 0, activity: `reading #${relevant.at(-1).seq}` });
-      console.log(`${lines.join('\n')}\n\ncursor #${fresh.at(-1).seq}. Act on the posts above; when that piece is finished, run: ${b} wait`);
+      // --since above the cursor skipped (cursor, since], so the cursor stays put.
+      const gapFree = since <= cursor;
+      const next = gapFree ? Math.max(cursor, fresh.at(-1).seq) : cursor;
+      setState(p, as, { phase: 'working', wait_pid: null, last_read_seq: next, idle_waits: 0, activity: `reading #${relevant.at(-1).seq}` });
+      const where = gapFree ? `cursor #${next}` : `cursor stays at #${cursor} (--since skipped #${cursor + 1}..#${since}; a plain read shows them)`;
+      console.log(`${lines.join('\n')}\n\n${where}. Act on the posts above; when that piece is finished, run: ${b} wait`);
       return;
     }
     if (swarm.done && as !== 'coordinator') {
@@ -661,23 +770,28 @@ async function editMember(p, fn) {
 async function cmdKill(p, as, o) {
   requireMember(p, as);
   const name = String(o.name || o._[0] || '');
-  await editMember(p, (r) => {
+  const { heir, helpers } = await editMember(p, (r) => {
     const t = own(r.members, name);
     if (!t) fail(`no member ${name}`);
     if (['coordinator', 'monitor'].includes(name)) fail(`${name} cannot be killed`);
     if (as !== 'coordinator' && t.owner !== as) fail(`only ${t.owner === 'coordinator' ? 'the coordinator' : `the coordinator or ${t.owner}`} can kill ${name}`);
     t.killed = true;
     t.killed_at = now();
+    // Its live helpers move to its own owner, who now gets their reports and nudges.
+    const to = liveOwner(r, name);
+    const moved = Object.entries(r.members).filter(([, m]) => m.owner === name && !m.killed).map(([n, m]) => ((m.owner = to), n));
+    return { heir: to, helpers: moved };
   });
   touch(p, as);
-  console.log(`Killed ${name}; the name cannot be reused. Its Agent stops at its next board command (or stop it now with TaskStop). Its helpers are not killed. If it worked in a branch worktree, land its commits first.`);
+  const kids = helpers.length ? ` Its helpers (${helpers.join(', ')}) now report to ${heir}; mentions of ${name} reach ${heir}.` : ` Mentions of ${name} now reach ${heir}.`;
+  console.log(`Killed ${name}; the name cannot be reused. Its Agent stops at its next board command (or stop it now with TaskStop).${kids} If it worked in a branch worktree, land its commits first.`);
 }
 
 async function cmdModel(p, as, o) {
   requireMember(p, as);
   const name = String(o.name || as);
   const model = String(o.model || '');
-  if (!model) fail('pass --model <inherit|opus|sonnet|haiku|fable>');
+  if (!MODELS.includes(model)) fail(`pass --model <${MODELS.join('|')}>`);
   await editMember(p, (r) => {
     const t = own(r.members, name);
     if (!t || t.killed) fail(`no live member ${name}`);
@@ -685,7 +799,8 @@ async function cmdModel(p, as, o) {
     t.model = model;
   });
   touch(p, as);
-  console.log(`Recorded model ${model} for ${name}. A running Agent keeps its model: stop it with TaskStop, then spawn a replacement Agent with name "${name}", model "${model}" and the same prompt (ending in \`${tilde(binPath(p, name))} join\`). It resumes from ${name}'s cursor.`);
+  const spec = model === 'inherit' ? 'no model parameter (it inherits yours)' : `model "${model}"`;
+  console.log(`Recorded model ${model} for ${name}. A running Agent keeps its model: stop it with TaskStop, then spawn a replacement Agent with name "${name}", ${spec} and the same prompt (ending in \`${tilde(binPath(p, name))} join\`). It resumes from ${name}'s cursor.`);
 }
 
 async function cmdTitle(p, as, o) {
@@ -727,6 +842,7 @@ async function cmdChannel(p, as, o) {
     if (target !== as && as !== 'coordinator' && m.owner !== as) fail(`you cannot change ${target}'s channels`);
     m.channels ||= [];
     if (op === 'subscribe') {
+      if (c.archived) fail(`#${ch} is archived`);
       if (!m.channels.includes(ch)) m.channels.push(ch);
       return `${target} subscribed to #${ch}`;
     }
@@ -760,12 +876,16 @@ function listSwarms() {
   } catch {}
   const out = [];
   for (const d of dirs) {
-    const p = paths(d.name);
-    const s = readJSON(p.swarm);
-    if (!s) continue;
-    const board = readBoard(p);
-    const r = readJSON(p.members, { members: {} });
-    out.push({ id: d.name, title: s.title, created_at: s.created_at, done: !!s.done, cwd: s.cwd, members: Object.keys(r.members).length, posts: board.length, last_time: board.at(-1)?.time || s.created_at });
+    // One corrupt swarm dir must not break the list, the picker or every monitor tick.
+    try {
+      const p = paths(d.name);
+      const s = readJSON(p.swarm);
+      if (!s || typeof s !== 'object') continue;
+      const board = readBoard(p);
+      const r = readJSON(p.members);
+      if (!r?.members || typeof r.members !== 'object') continue;
+      out.push({ id: d.name, title: s.title, created_at: s.created_at, done: !!s.done, cwd: s.cwd, members: Object.keys(r.members).length, posts: board.length, last_time: board.at(-1)?.time || s.created_at });
+    } catch {}
   }
   return out.sort((a, b) => b.last_time - a.last_time);
 }
@@ -812,7 +932,8 @@ function monitorSwarm(s) {
     const x = snap.board.find((y) => y.seq === seq);
     if (mon.nudged[m.name] === seq || now() - x.time < 60000) continue;
     const how = m.cursor === 0 && !m.posts ? `it never joined; spawn its Agent again with the prompt add printed` : `SendMessage to ${m.name}, "new board messages (#${seq}); run your wait command"`;
-    post(p, 'monitor', `@coordinator [nudge] ${m.name} is ${m.status} with unread mentions (#${m.pending.join(', #')}). Revive it: ${how}.`);
+    // The owner ran the add and spawned the Agent, so the owner is the one who can revive it.
+    post(p, 'monitor', `@${liveOwner(snap.roster, m.name)} [nudge] ${m.name} is ${m.status} with unread mentions (#${m.pending.join(', #')}). Revive it: ${how}.`);
     mon.nudged[m.name] = seq;
     save();
   }
@@ -842,8 +963,36 @@ function send(res, code, body, headers = {}) {
 }
 
 const IMG = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
-// Same pattern as screenshots() in ui/index.html.
-const shotPaths = (text) => [...text.matchAll(/(?:^|\n)Screenshot: (\/[^\n|]+?)\s*(?:\|\s*([^\n]*))?(?=\n|$)/g)].map((m) => m[1]);
+// Same pattern as fmtText() in ui/index.html.
+const SHOT_RE = /(?:^|\n)Screenshot: (\/[^\n|]+?)\s*(?:\|\s*([^\n]*))?(?=\n|$)/g;
+const shotPaths = (text) => [...text.matchAll(SHOT_RE)].map((m) => m[1]);
+
+const ASK_RE = /^(?:\s*@[\w#-]+)*\s*\[needs-you\]/i;
+// Facts the Overview needs from the whole board, since the page only loads the latest 200 posts.
+// asks: posts waiting on the human (an @user mention or a [needs-you] report). One is answered by a later
+// user post addressed to its author or to whoever it was sent to (a [needs-you] goes via the coordinator),
+// or dropped once its author posts again without asking (it moved on).
+function boardSummary(board) {
+  const last = {};
+  const mentioned = {};
+  const briefs = {};
+  const shots = [];
+  let asks = [];
+  for (const x of board) {
+    if (x.agent === 'user') {
+      const to = new Set(x.to || []);
+      asks = asks.filter((a) => !to.has(a.agent) && !a.to.some((n) => to.has(n)));
+    } else {
+      asks = asks.filter((a) => a.agent !== x.agent);
+      if (x.to?.includes('user') || ASK_RE.test(x.text)) asks.push({ seq: x.seq, agent: x.agent, time: x.time, text: x.text.slice(0, 300), to: (x.to || []).filter((n) => n !== 'user') });
+    }
+    last[x.agent] = { seq: x.seq, time: x.time, text: x.text.slice(0, 400) };
+    for (const n of x.to || []) mentioned[n] = x.seq;
+    if (x.kind === 'brief' && x.to?.length === 1) briefs[x.to[0]] ??= x.text.replace(/^@\S+\s*/, '').split('\n')[0].slice(0, 300);
+    for (const m of x.text.matchAll(SHOT_RE)) shots.push({ seq: x.seq, agent: x.agent, time: x.time, path: m[1], caption: m[2] || '' });
+  }
+  return { last, mentioned, briefs, shots, asks };
+}
 
 async function handle(req, res, token) {
   // DNS rebinding guard: a page on evil.example resolving to 127.0.0.1 sends Host: evil.example, so only
@@ -852,7 +1001,7 @@ async function handle(req, res, token) {
   if (![`127.0.0.1:${lp}`, `localhost:${lp}`].includes(req.headers.host)) return send(res, 403, { error: 'forbidden host' });
   const u = new URL(req.url, 'http://127.0.0.1');
   const q = u.searchParams;
-  if (u.pathname === '/api/ping') return send(res, 200, { ok: true });
+  if (u.pathname === '/api/ping') return send(res, 200, { ok: true, pid: process.pid, root: ROOT, version: VERSION });
   if (u.pathname === '/' || u.pathname === '/index.html') {
     return send(res, 200, fs.readFileSync(UI), { 'Content-Type': 'text/html; charset=utf-8' });
   }
@@ -871,7 +1020,7 @@ async function handle(req, res, token) {
     const sinceRaw = q.get('since');
     const since = sinceRaw && Number.isFinite(+sinceRaw) ? +sinceRaw : -1;
     const messages = since < 0 ? board.slice(-200) : board.filter((x) => x.seq > since);
-    const body = { swarm, title: roster.title, channels: roster.channels || {}, members, plan: readJSON(p.plan), head: board.at(-1)?.seq ?? 0, first_seq: board[0]?.seq ?? 0, total: board.length, messages };
+    const body = { swarm, title: roster.title, channels: roster.channels || {}, members, plan: readJSON(p.plan), head: board.at(-1)?.seq ?? 0, first_seq: board[0]?.seq ?? 0, total: board.length, summary: boardSummary(board), messages };
     const json = JSON.stringify(body);
     const etag = `"${crypto.createHash('sha1').update(json).digest('hex').slice(0, 16)}"`;
     if (req.headers['if-none-match'] === etag) return send(res, 304, '', { ETag: etag });
@@ -912,13 +1061,16 @@ async function handle(req, res, token) {
   if (u.pathname === '/api/post' && req.method === 'POST') {
     const origin = req.headers.origin;
     if (req.headers['x-swarm-token'] !== token || (origin && origin !== `http://${req.headers.host}`)) return send(res, 403, { error: 'forbidden' });
-    let raw = '';
+    // Bytes first, decoded once: a multibyte character split across chunks must not become U+FFFD.
+    const chunks = [];
+    let size = 0;
     for await (const chunk of req) {
-      raw += chunk;
-      if (raw.length > 30000) return send(res, 413, { error: 'too large' });
+      chunks.push(chunk);
+      size += chunk.length;
+      if (size > 100000) return send(res, 413, { error: 'too large' });
     }
     try {
-      const msg = post(p, 'user', JSON.parse(raw).text);
+      const msg = post(p, 'user', JSON.parse(Buffer.concat(chunks).toString('utf8')).text);
       return send(res, 200, { ok: true, seq: msg.seq, to: msg.to });
     } catch (e) {
       return send(res, 400, { error: e.message });
@@ -929,7 +1081,10 @@ async function handle(req, res, token) {
 
 async function cmdServe(o) {
   fs.mkdirSync(ROOT, { recursive: true });
-  const token = crypto.randomBytes(16).toString('hex');
+  const prev = readJSON(SERVER_FILE);
+  if (prev?.pid && prev.pid !== process.pid && isServer(prev.pid)) fail(`a swarm server already runs for ${ROOT} (pid ${prev.pid}, port ${prev.port}); stop that pid first`);
+  // The token survives restarts, so open tabs and stored tokens keep working; server.json is owner-only.
+  const token = /^[0-9a-f]{32}$/.test(prev?.token) ? prev.token : crypto.randomBytes(16).toString('hex');
   const server = http.createServer((req, res) => {
     handle(req, res, token).catch((e) => {
       console.error(new Date().toISOString(), req.url, e.stack || e);
@@ -946,7 +1101,7 @@ async function cmdServe(o) {
   } catch {
     port = await listen(0);
   }
-  writeJSON(SERVER_FILE, { port, pid: process.pid, token, started_at: now() });
+  writeJSON(SERVER_FILE, { port, pid: process.pid, token, started_at: now(), version: VERSION }, 0o600);
   console.log(new Date().toISOString(), `swarm UI on http://127.0.0.1:${port}/ (pid ${process.pid})`);
   setInterval(monitorTick, 10000);
   monitorTick();
@@ -967,11 +1122,11 @@ const HELP = `usage: swarm.mjs <command> [--swarm ID --as NAME] ...
 async function main() {
   const o = parseArgs(process.argv.slice(2));
   const cmd = o._.shift();
+  if (!cmd || cmd === 'help' || o.help) return console.log(HELP);
   if (cmd === 'start') return cmdStart(o);
   if (cmd === 'serve') return cmdServe(o);
   if (cmd === 'open') return cmdOpen(o);
   if (cmd === 'list') return console.log(listSwarms().map((s) => `${s.id}  ${s.done ? 'finished' : 'active  '}  ${s.posts} posts  ${s.title}`).join('\n') || '(no swarms)');
-  if (!cmd || cmd === 'help' || o.help) return console.log(HELP);
   const p = paths(o.swarm);
   loadSwarm(p);
   const as = typeof o.as === 'string' ? o.as : '';
