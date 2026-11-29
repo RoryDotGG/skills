@@ -275,7 +275,11 @@ test('a post after [done] says it reopened the swarm', () => {
   assert.match(C2(['post', '[done] all good']).out, /marked finished/);
   assert.match(C2(['post', '@w one more thing']).out, /reopened/);
   C2(['post', '[done] all good']);
+  // Once finished, a live member reads as finished, not working off a fresh heartbeat.
+  const row = (out, n) => out.split('\n').find((l) => l.trim().startsWith(n));
+  assert.match(row(C2(['status']).out, 'coordinator'), /\bfinished\b/);
   assert.match(C2(['add', '--name', 'w2', '--brief', 'x']).out, /reopened/);
+  assert.doesNotMatch(row(C2(['status']).out, 'coordinator'), /\bfinished\b/);
   // A torn last line (a writer killed mid-append) must not swallow the next post.
   fs.appendFileSync(path.join(S2.dir, 'board.jsonl'), '{"seq":99,"agent":"w","text":"torn');
   const n = +C2(['post', 'after the tear']).out.match(/#(\d+)/)[1];
