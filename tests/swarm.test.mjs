@@ -214,6 +214,19 @@ test('killing an owner moves its helpers to the next owner up, and mentions of i
   assert.deepEqual((await pagePost(S.server, S.id, '@monitor please look')).to, ['coordinator']);
 });
 
+test('the page lists posts waiting on the user until a reply addressed to them', async () => {
+  add('ask1');
+  add('ask2');
+  S.as('ask1')(['post', '@user pick a name']);
+  S.as('ask2')(['post', '@coordinator [needs-you] Postgres or SQLite?']);
+  const asks = async () => JSON.parse((await get(S.server.port, `/api/swarm?swarm=${S.id}`)).body).summary.asks.map((a) => a.agent).filter((n) => n.startsWith('ask'));
+  assert.deepEqual(await asks(), ['ask1', 'ask2']);
+  await pagePost(S.server, S.id, '@ask1 call it Hive');
+  assert.deepEqual(await asks(), ['ask2']);
+  await pagePost(S.server, S.id, 'Postgres'); // no mention: goes to the coordinator, who relays [needs-you]
+  assert.deepEqual(await asks(), []);
+});
+
 test('the page decodes a body split inside a multibyte character', async () => {
   const body = Buffer.from(JSON.stringify({ text: 'split → test' }));
   const cut = body.indexOf(Buffer.from('→')) + 1;

@@ -62,7 +62,7 @@ You wake when the background wait exits (it prints the posts that concern you), 
 4. **Revive stopped members.** A member whose Agent has ended is `stopped` (or `quiet`); a mention will not reach it. Send it `SendMessage` (to its name): `new board messages (#N); run your wait command`. If SendMessage is not available, or the member never joined, spawn a new Agent with the same name and prompt instead; `join` resumes it from its cursor. The monitor posts `[nudge]` when this is needed, to the member's owner (you, or the worker that added a helper).
 5. **Re-park.** Before you end any turn, make sure exactly one `C wait --timeout 0` is running in the background. If the previous one has not exited (you have had no notice for it), do not start another; a duplicate just prints "already running" and exits.
 
-Relay user decisions: a worker posting `@coordinator [needs-you] ...` needs the user. Ask them in chat, then post the answer to the worker. The user can also post on the board from the page; a post with no mention reaches you, and `@name` reaches that worker directly.
+Relay user decisions: a worker posting `@coordinator [needs-you] ...` needs the user. Ask them in chat, then post the answer to the worker. The page also shows a "Waiting on you" bar on every tab (and a count in the tab title) for each `[needs-you]` and `@user` post until the user replies on the board to its author or recipient, or its author posts again. The user can also post on the board from the page; a post with no mention reaches you, and `@name` reaches that worker directly.
 
 ## Board rules (workers get the same rules from `join`)
 

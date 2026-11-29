@@ -96,6 +96,9 @@ h2 { font-size: 13px; font-weight: 600; margin: 20px 0 8px; color: var(--muted);
 .tag.done { color: var(--success); } .tag.stall, .tag.blocked, .tag.quota { color: var(--warning); } .tag.needs-you { color: var(--primary); } .tag.nudge { color: var(--muted); }
 .shot { display: block; max-width: 280px; margin: 6px 0; border: 1px solid var(--border); border-radius: 6px; }
 .linkbtn { background: none; border: 0; color: var(--primary); padding: 0; font-size: 12px; }
+.askbar { margin-top: 8px; border: 1px solid var(--primary); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.askbar > b { color: var(--primary); margin-right: 8px; }
+.askbar .ask { margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .divider { display: flex; align-items: center; gap: 8px; color: var(--primary); font-size: 12px; margin: 8px 0; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--primary); opacity: .5; }
 .center { text-align: center; padding: 8px; }
@@ -170,6 +173,7 @@ pre.raw { background: var(--card); border: 1px solid var(--border); border-radiu
       <span class="live" id="live"><i></i><span>Live</span></span>
     </div>
     <div id="statusline">Looking for this swarm…</div>
+    <div id="askbar" class="askbar" role="status" hidden></div>
     <nav role="tablist" aria-label="Swarm views" id="tabs">
       <button role="tab" data-tab="overview" id="t-overview" aria-controls="tab-overview">Overview</button>
       <button role="tab" data-tab="board" id="t-board" aria-controls="tab-board">Board<span class="n" id="n-board"></span></button>
@@ -347,10 +351,10 @@ async function loadEarlier() {
 // ---------- rendering ----------
 function render(newPosts = false) {
   const d = S.data; if (!d) return;
-  document.title = `${d.title || d.swarm.title} · Swarm`;
   $('#title').textContent = d.title || d.swarm.title;
   $('#donechip').innerHTML = d.swarm.done ? '<span class="chip done">Finished</span>' : '';
   renderStatus();
+  renderAsks();
   $('#n-board').textContent = d.total || '';
   $('#n-members').textContent = d.members.filter((m) => !m.killed).length;
   $('#composer').hidden = !token || S.tab !== 'board';
@@ -366,6 +370,22 @@ function renderStatus() {
   const count = (...st) => ms.filter((m) => st.includes(m.status)).length;
   const last = S.msgs.at(-1);
   $('#statusline').textContent = [`${count('working', 'starting', 'quiet')} active`, `${count('waiting', 'stopped')} waiting`, `${count('killed')} killed`, last ? `last post ${ago(last.time)}` : 'no posts yet', 'you are user'].join(' · ');
+}
+
+// Waiting on you: shown on every tab and in the tab title, so it is seen from another tab or device.
+// Browser notifications need a secure context (127.0.0.1 is one; a LAN address is not).
+const canNotify = window.isSecureContext && 'Notification' in window;
+function renderAsks() {
+  const d = S.data, asks = d.swarm.done ? [] : sum().asks || [];
+  document.title = `${asks.length ? `(${asks.length}) ` : ''}${d.title || d.swarm.title} · Swarm`;
+  const bar = $('#askbar');
+  bar.hidden = !asks.length;
+  bar.innerHTML = !asks.length ? '' : `<b>Waiting on you</b>${canNotify && Notification.permission === 'default' ? '<button class="linkbtn" id="alerts">Turn on alerts</button>' : ''}`
+    + asks.map((a) => `<div class="ask"><button class="pill" data-seq="${a.seq}">#${a.seq}</button> ${esc(a.agent)}: ${esc(a.text.split('\n')[0].slice(0, 160))}${token ? ` <button class="linkbtn" data-reply="${esc(a.agent)}">Reply</button>` : ''}</div>`).join('');
+  const top = asks.at(-1);
+  if (!top || top.seq <= store.get(`swarm-asked-${id}`, 0)) return;
+  store.set(`swarm-asked-${id}`, top.seq);
+  if (canNotify && Notification.permission === 'granted' && document.hidden) new Notification(`${top.agent} is waiting on you`, { body: top.text.slice(0, 140), tag: `swarm-${id}` });
 }
 
 function fmtText(text, seq) {
@@ -480,7 +500,7 @@ function threadState(names) {
   const bn = byName(), ms = names.map((n) => bn[n]).filter(Boolean), done = doneSet();
   if (!ms.length) return 'queued';
   const lastPosts = ms.map((m) => sum().last[m.name]).filter(Boolean);
-  if (lastPosts.some((x) => tagged(x, 'needs-you'))) return 'needs you';
+  if (ms.some((m) => (sum().asks || []).some((a) => a.agent === m.name))) return 'needs you';
   if (ms.every((m) => done.has(m.name) || m.status === 'killed')) return S.data.swarm.done ? 'done' : 'waiting on @coordinator';
   if (ms.some((m) => m.status === 'quiet' || (m.status === 'stopped' && !done.has(m.name)))) return 'stuck';
   if (lastPosts.some((x) => tagged(x, 'blocked'))) return 'stuck';
@@ -649,6 +669,8 @@ document.addEventListener('click', async (e) => {
   const ex = e.target.closest('[data-expand]'); if (ex) { const s = +ex.dataset.expand; S.expanded.has(s) ? S.expanded.delete(s) : S.expanded.add(s); return renderBoard(); }
   if (e.target.id === 'earlier') { const before = S.mounted; S.mounted += 200; if (filtered().length < S.mounted) await loadEarlier(); renderBoard(); return void before; }
   if (e.target.id === 'showkilled') { S.showKilled = true; return renderMembers(); }
+  if (e.target.id === 'alerts') return Notification.requestPermission().then(() => renderAsks());
+  const rp = e.target.closest('[data-reply]'); if (rp) { selectTab('board'); ta.value = `@${rp.dataset.reply} `; ta.focus(); return; }
   const shot = e.target.closest('[data-shot]'); if (shot) { e.shiftKey ? (S.base = shot.dataset.shot) : (S.shot = shot.dataset.shot); return renderOverview(); }
   const cp = e.target.closest('[data-copy]'); if (cp) { try { await navigator.clipboard.writeText($('#tab-raw')._raw[cp.dataset.copy]); cp.textContent = 'Copied'; } catch { cp.textContent = 'Copy failed'; } }
 });

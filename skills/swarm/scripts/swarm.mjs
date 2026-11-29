@@ -967,19 +967,31 @@ const IMG = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', 
 const SHOT_RE = /(?:^|\n)Screenshot: (\/[^\n|]+?)\s*(?:\|\s*([^\n]*))?(?=\n|$)/g;
 const shotPaths = (text) => [...text.matchAll(SHOT_RE)].map((m) => m[1]);
 
+const ASK_RE = /^(?:\s*@[\w#-]+)*\s*\[needs-you\]/i;
 // Facts the Overview needs from the whole board, since the page only loads the latest 200 posts.
+// asks: posts waiting on the human (an @user mention or a [needs-you] report). One is answered by a later
+// user post addressed to its author or to whoever it was sent to (a [needs-you] goes via the coordinator),
+// or dropped once its author posts again without asking (it moved on).
 function boardSummary(board) {
   const last = {};
   const mentioned = {};
   const briefs = {};
   const shots = [];
+  let asks = [];
   for (const x of board) {
+    if (x.agent === 'user') {
+      const to = new Set(x.to || []);
+      asks = asks.filter((a) => !to.has(a.agent) && !a.to.some((n) => to.has(n)));
+    } else {
+      asks = asks.filter((a) => a.agent !== x.agent);
+      if (x.to?.includes('user') || ASK_RE.test(x.text)) asks.push({ seq: x.seq, agent: x.agent, time: x.time, text: x.text.slice(0, 300), to: (x.to || []).filter((n) => n !== 'user') });
+    }
     last[x.agent] = { seq: x.seq, time: x.time, text: x.text.slice(0, 400) };
     for (const n of x.to || []) mentioned[n] = x.seq;
     if (x.kind === 'brief' && x.to?.length === 1) briefs[x.to[0]] ??= x.text.replace(/^@\S+\s*/, '').split('\n')[0].slice(0, 300);
     for (const m of x.text.matchAll(SHOT_RE)) shots.push({ seq: x.seq, agent: x.agent, time: x.time, path: m[1], caption: m[2] || '' });
   }
-  return { last, mentioned, briefs, shots };
+  return { last, mentioned, briefs, shots, asks };
 }
 
 async function handle(req, res, token) {
