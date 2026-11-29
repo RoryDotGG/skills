@@ -56,6 +56,10 @@ The path above is for a global install; a project install lives in `.claude/skil
 
 Swarms are quota heavy: every worker is a full agent session. Keep them small, usually 2 to 5 workers plus a verifier.
 
+### Tests
+
+`node --test` from the repository root runs `tests/swarm.test.mjs`. It drives the real CLI, UI server and monitor in throwaway `SWARM_ROOT` directories and takes about 30 seconds.
+
 ## Licence
 
 [MIT](LICENSE)
