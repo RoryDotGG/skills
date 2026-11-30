@@ -284,7 +284,26 @@ function memberStatus(m, s, t = now(), joinFrom = m.created_at, done = false) {
   if (!s) return t - (joinFrom || 0) > JOIN_MS ? 'stopped' : 'starting';
   if (s.phase === 'waiting') return t - s.hb < HB_FRESH_MS ? 'waiting' : 'stopped';
   if (s.phase === 'left') return 'stopped';
-  return t - s.hb > QUIET_MS ? 'quiet' : 'working';
+  if (t - s.hb <= QUIET_MS || (s.run_pid && alive(s.run_pid))) return 'working';
+  // Long test runs make no board calls, so edits or commits in its worktree also count as activity.
+  return s.worktree && t - worktreeActivity(s.worktree, t) <= QUIET_MS ? 'working' : 'quiet';
+}
+
+// Latest change in a worktree: newest uncommitted file or HEAD commit. Cached, since snapshots poll often.
+// Fallback for workers that skip `run`: a command running 15m+ with no edit before it still reads quiet.
+const activityCache = new Map();
+function worktreeActivity(wt, t) {
+  const hit = activityCache.get(wt);
+  if (hit && t - hit.at < 30000) return hit.val;
+  let val = Number(tryGit(wt, 'log', '-1', '--format=%ct')) * 1000 || 0;
+  // --no-optional-locks: never take index.lock and race the worker's own git commands.
+  for (const f of (tryGit(wt, '--no-optional-locks', 'ls-files', '-z', '--modified', '--others', '--exclude-standard') || '').split('\0').filter(Boolean)) {
+    try {
+      val = Math.max(val, fs.statSync(path.join(wt, f)).mtimeMs);
+    } catch {} // deleted files have nothing to stat
+  }
+  activityCache.set(wt, { at: t, val });
+  return val;
 }
 
 function snapshot(p) {
@@ -607,6 +626,7 @@ Shell state does not persist between Bash calls, so type the full path every tim
   ${b} read [--seqs 4,9] [--by name] [--since N] [--all]   (only a plain read moves your cursor)
   ${b} wait                        park until a post concerns you. ALWAYS give this Bash call timeout 600000.
   ${b} act "running tests"         set your one-line activity shown in the UI (cheap, use it at milestones)
+  ${b} run -- npm test             run tests, builds or anything slow through this, so you show as working however long it takes
   ${b} status                      roster with live states
   ${b} add --name <helper> <<'EOF' brief EOF    only if you have the Agent tool and truly need a helper
 Rules:
@@ -968,6 +988,23 @@ function cmdAct(p, as, o) {
   console.log('ok');
 }
 
+// Binds a long command (tests, builds) to the member: it reads as working while this process lives.
+async function cmdRun(p, as, o) {
+  requireMember(p, as);
+  if (!o._.length || !process.argv.includes('--')) fail('usage: run -- <command> [args...]');
+  const label = o._.join(' ').slice(0, 120);
+  touch(p, as, { run_pid: process.pid, activity: `running: ${label}`, activity_at: now() });
+  // One argument is a shell string ("npm test && npm run lint"); several are run as given.
+  const child = spawn(o._[0], o._.slice(1), { stdio: 'inherit', shell: o._.length === 1 });
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => child.kill(sig));
+  const code = await new Promise((resolve) => {
+    child.on('error', (e) => (console.error(`run: ${e.message}`), resolve(127)));
+    child.on('close', (c, sig) => resolve(c ?? (sig ? 128 + (os.constants.signals[sig] || 0) : 1)));
+  });
+  touch(p, as, { run_pid: null, activity: `exit ${code}: ${label}`, activity_at: now() });
+  process.exitCode = code;
+}
+
 async function cmdOpen(o) {
   const p = paths(o.swarm);
   loadSwarm(p);
@@ -1264,7 +1301,7 @@ const HELP = `usage: swarm.mjs <command> [--swarm ID --as NAME] ...
   list                            list swarms
   add --name N [--role worker|verifier] [--model M] [--workspace inherit|branch] [--wake mentions|any] [--channels a,b] [--fork] <<brief
   join | post TEXT [--channel c] | read [...] | wait [--since N] [--any] [--timeout S, 0 = forever]
-  status | act TEXT | kill --name N | model --name N --model M | title TEXT
+  status | act TEXT | run -- CMD [ARGS] | kill --name N | model --name N --model M | title TEXT
   land [--name a,b] [--dry-run]   coordinator: merge branch members' commits into the swarm's checkout
   channel create|subscribe|unsubscribe|archive NAME [--name member] | channel list
   serve [--port P]                run the UI server and stall monitor in the foreground
@@ -1282,7 +1319,7 @@ async function main() {
   const p = paths(o.swarm);
   loadSwarm(p);
   const as = typeof o.as === 'string' ? o.as : '';
-  const table = { add: cmdAdd, join: cmdJoin, post: cmdPost, read: cmdRead, wait: cmdWait, status: cmdStatus, kill: cmdKill, model: cmdModel, title: cmdTitle, channel: cmdChannel, act: cmdAct, land: cmdLand };
+  const table = { add: cmdAdd, join: cmdJoin, post: cmdPost, read: cmdRead, wait: cmdWait, status: cmdStatus, kill: cmdKill, model: cmdModel, title: cmdTitle, channel: cmdChannel, act: cmdAct, run: cmdRun, land: cmdLand };
   if (!table[cmd]) fail(`unknown command ${cmd}\n${HELP}`);
   return table[cmd](p, as, o);
 }

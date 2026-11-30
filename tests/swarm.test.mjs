@@ -541,3 +541,45 @@ test('land merges branch members into the checkout and stops cleanly on a confli
   assert.match(again, /w1: w1 has nothing new/);
   assert.match(again, /w3: merged w3/);
 });
+
+test('a worker editing its worktree between board commands stays working, not quiet', () => {
+  // Regression: a worker running long tests with no board command for 15 minutes was marked quiet,
+  // and the monitor posted a false [stall] while it was still working.
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z' } }).trim();
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-repo-'));
+  roots.push(repo);
+  g(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'base\n');
+  g(repo, 'add', '.');
+  g(repo, 'commit', '-qm', 'base');
+  const T = start(newRoot(), ['--cwd', repo]);
+  const Cl = T.as('coordinator');
+  assert.equal(Cl(['add', '--name', 'qw', '--workspace', 'branch', '--brief', 'x']).code, 0);
+  const wt = `${repo}-wt-qw`;
+  roots.push(wt);
+  g(repo, 'worktree', 'add', '-q', '-b', 'qw', wt);
+  assert.equal(T.as('qw')(['join'], { cwd: wt }).code, 0);
+  const sf = path.join(T.dir, 'state', 'qw.json');
+  fs.writeFileSync(sf, JSON.stringify({ ...JSON.parse(fs.readFileSync(sf, 'utf8')), phase: 'working', hb: Date.now() - 20 * 60000 }));
+  assert.match(Cl(['status']).out, /qw\s+worker\s+quiet/);
+  fs.writeFileSync(path.join(wt, 'f.txt'), 'editing\n');
+  assert.match(Cl(['status']).out, /qw\s+worker\s+working/);
+});
+
+test('run keeps a member working for as long as its command runs, and passes its exit code through', async () => {
+  assert.equal(add('rw').code, 0);
+  assert.equal(S.as('rw')(['join']).code, 0);
+  const sf = path.join(S.dir, 'state', 'rw.json');
+  const age = () => fs.writeFileSync(sf, JSON.stringify({ ...JSON.parse(fs.readFileSync(sf, 'utf8')), phase: 'working', hb: Date.now() - 20 * 60000 }));
+  const st = () => C(['status']).out.match(/^rw\s+worker\s+(\S+)/m)[1];
+  assert.match(S.as('rw')(['run', 'node']).out, /usage: run -- /);
+  const job = runAsync(root, ['--swarm', S.id, '--as', 'rw', 'run', '--', process.execPath, '-e', 'setTimeout(() => process.exit(3), 2500)']);
+  const deadline = Date.now() + 2000;
+  while (!JSON.parse(fs.readFileSync(sf, 'utf8')).run_pid && Date.now() < deadline) await sleep(50);
+  age(); // the board heartbeat goes stale while the command runs
+  assert.equal(st(), 'working');
+  assert.equal((await job).code, 3);
+  assert.equal(JSON.parse(fs.readFileSync(sf, 'utf8')).run_pid, null);
+  age();
+  assert.equal(st(), 'quiet');
+});
