@@ -27,9 +27,9 @@ function newRoot() {
   roots.push(r);
   return r;
 }
-function run(root, args, { input, cwd } = {}) {
+function run(root, args, { input, cwd, env } = {}) {
   try {
-    const out = execFileSync(process.execPath, [CLI, ...args], { cwd, env: { ...process.env, SWARM_ROOT: root }, input: input ?? '', encoding: 'utf8' });
+    const out = execFileSync(process.execPath, [CLI, ...args], { cwd, env: { ...process.env, ...env, SWARM_ROOT: root }, input: input ?? '', encoding: 'utf8' });
     return { code: 0, out };
   } catch (e) {
     return { code: e.status, out: `${e.stdout}${e.stderr}` };
@@ -40,8 +40,8 @@ function runAsync(root, args) {
     execFile(process.execPath, [CLI, ...args], { env: { ...process.env, SWARM_ROOT: root } }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr }));
   });
 }
-function start(root, extra = []) {
-  const r = run(root, ['start', '--title', 'test', ...extra]);
+function start(root, extra = [], env = {}) {
+  const r = run(root, ['start', '--title', 'test', ...extra], { env });
   assert.equal(r.code, 0, r.out);
   const server = JSON.parse(fs.readFileSync(path.join(root, 'server.json'), 'utf8'));
   servers.push(server.pid);
@@ -70,9 +70,9 @@ function pagePost(server, id, text) {
     q.end(JSON.stringify({ text }));
   });
 }
-function get(port, url, host = `127.0.0.1:${port}`) {
+function get(port, url, { host = `127.0.0.1:${port}`, token = S.server.token } = {}) {
   return new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port, path: url, agent: false, headers: { Host: host } }, (res) => {
+    http.get({ host: '127.0.0.1', port, path: url, agent: false, headers: { Host: host, ...(token ? { 'X-Swarm-Token': token } : {}) } }, (res) => {
       let body = '';
       res.on('data', (c) => (body += c));
       res.on('end', () => resolve({ status: res.statusCode, body }));
@@ -303,8 +303,8 @@ test('--help never starts anything, and bin wrappers work from any directory wit
 test('the server refuses foreign Host headers and bad /api/file paths', async () => {
   const port = S.server.port;
   assert.equal((await get(port, '/api/swarms')).status, 200);
-  assert.equal((await get(port, '/api/swarms', `evil.example:${port}`)).status, 403);
-  assert.equal((await get(port, `/api/raw?swarm=${S.id}`, `evil.example:${port}`)).status, 403);
+  assert.equal((await get(port, '/api/swarms', { host: `evil.example:${port}` })).status, 403);
+  assert.equal((await get(port, `/api/raw?swarm=${S.id}`, { host: `evil.example:${port}` })).status, 403);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-shot-'));
   roots.push(dir);
@@ -342,8 +342,63 @@ test('server.json is owner-only, and a restart keeps the token', async () => {
   assert.equal(fs.statSync(path.join(r, 'server.json')).mode & 0o777, 0o600);
   process.kill(T.server.pid);
   while (alive(T.server.pid)) await sleep(50);
-  assert.match(run(r, ['open', '--swarm', T.id]).out, new RegExp(`#token=${T.server.token}`));
-  servers.push(JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8')).pid);
+  assert.match(run(r, ['open', '--swarm', T.id]).out, /#pair=[0-9a-f]{32}\n$/);
+  const now = JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8'));
+  servers.push(now.pid);
+  assert.equal(now.token, T.server.token);
+});
+
+function pairTrade(port, code, origin) {
+  return new Promise((resolve, reject) => {
+    const q = http.request({ host: '127.0.0.1', port, agent: false, method: 'POST', path: '/api/pair', headers: { 'X-Swarm-Pair': code, ...(origin ? { Origin: origin } : {}) } }, (r) => {
+      let b = '';
+      r.on('data', (c) => (b += c));
+      r.on('end', () => resolve({ status: r.statusCode, body: b ? JSON.parse(b) : {} }));
+    });
+    q.on('error', reject);
+    q.end();
+  });
+}
+
+test('reads need the token, and UI links carry a one-time pairing code instead of it', async () => {
+  const port = S.server.port;
+  for (const url of ['/api/swarms', `/api/swarm?swarm=${S.id}`, `/api/messages?swarm=${S.id}`, `/api/raw?swarm=${S.id}`, `/api/file?swarm=${S.id}&path=/x.png`]) {
+    assert.equal((await get(port, url, { token: '' })).status, 401, url);
+    assert.equal((await get(port, url, { token: 'f'.repeat(32) })).status, 401, url);
+  }
+  assert.equal((await get(port, '/', { token: '' })).status, 200);
+  assert.equal((await get(port, '/api/ping', { token: '' })).status, 200);
+
+  const link = run(root, ['open', '--swarm', S.id]).out.trim();
+  assert.ok(!link.includes(S.server.token), link);
+  const code = link.match(/#pair=([0-9a-f]{32})$/)[1];
+  assert.equal((await pairTrade(port, code, 'http://evil.example')).status, 403);
+  const first = await pairTrade(port, code, `http://127.0.0.1:${port}`);
+  assert.deepEqual(first, { status: 200, body: { token: S.server.token } });
+  assert.equal((await pairTrade(port, code)).status, 403); // single use
+  assert.equal((await pairTrade(port, 'not-a-code')).status, 403);
+
+  const stale = run(root, ['open', '--swarm', S.id]).out.trim().match(/#pair=([0-9a-f]{32})$/)[1];
+  const old = new Date(Date.now() - 16 * 60000);
+  fs.utimesSync(path.join(root, 'pairs', stale), old, old);
+  assert.equal((await pairTrade(port, stale)).status, 403); // expired
+});
+
+test('the server exits when idle with every swarm finished, a reopening post restarts it, and stop stops it', { timeout: 20000 }, async () => {
+  const r = newRoot();
+  const env = { SWARM_IDLE_EXIT_MS: '1000' };
+  const T = start(r, [], env);
+  T.as('coordinator')(['post', '[done] finished'], { env });
+  for (let i = 0; i < 100 && alive(T.server.pid); i++) await sleep(100);
+  assert.equal(alive(T.server.pid), false);
+  assert.match(T.as('coordinator')(['post', 'one more thing'], { env }).out, /reopened/);
+  const again = JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8'));
+  servers.push(again.pid);
+  assert.notEqual(again.pid, T.server.pid);
+  assert.ok(alive(again.pid));
+  assert.match(run(r, ['stop']).out, /stopped/);
+  assert.equal(alive(again.pid), false);
+  assert.match(run(r, ['stop']).out, /no UI server/);
 });
 
 // A stand-in server: "legacy" answers a bare {ok} as pre-version servers did; "foreign" claims another root.
@@ -370,7 +425,8 @@ test('open replaces an older server of this root, and ignores a server of anothe
     const now = JSON.parse(fs.readFileSync(path.join(r, 'server.json'), 'utf8'));
     servers.push(now.pid);
     assert.notEqual(now.port, fake.port, url);
-    assert.match(url, new RegExp(`127\\.0\\.0\\.1:${now.port}/.*#token=${fake.token}`));
+    assert.match(url, new RegExp(`127\\.0\\.0\\.1:${now.port}/.*#pair=[0-9a-f]{32}`));
+    assert.equal(now.token, fake.token);
     assert.equal(alive(child.pid), mode === 'foreign');
   }
 });

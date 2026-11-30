@@ -479,7 +479,22 @@ async function ensureServer() {
     unlock(lockDir, me);
   }
 }
-const uiUrl = (s, id) => `http://127.0.0.1:${s.port}/?swarm=${encodeURIComponent(id)}#token=${s.token}`;
+// The UI link carries a one-time pairing code, never the server token: the page trades the code for the
+// token (POST /api/pair) and keeps the token in localStorage, so a link left in a transcript, log or tool
+// call is dead after its first use or PAIR_MS, whichever comes first.
+const PAIR_DIR = path.join(ROOT, 'pairs');
+const PAIR_MS = 15 * 60000;
+function uiUrl(s, id) {
+  fs.mkdirSync(PAIR_DIR, { recursive: true, mode: 0o700 });
+  for (const f of fs.readdirSync(PAIR_DIR)) {
+    try {
+      if (now() - fs.statSync(path.join(PAIR_DIR, f)).mtimeMs > PAIR_MS) fs.unlinkSync(path.join(PAIR_DIR, f));
+    } catch {}
+  }
+  const code = crypto.randomBytes(16).toString('hex');
+  fs.writeFileSync(path.join(PAIR_DIR, code), '', { mode: 0o600, flag: 'wx' });
+  return `http://127.0.0.1:${s.port}/?swarm=${encodeURIComponent(id)}#pair=${code}`;
+}
 
 // ---------- commands ----------
 
@@ -501,6 +516,7 @@ async function cmdStart(o) {
   const coord = tilde(binPath(p, 'coordinator'));
   console.log(`Swarm ${id} started: "${title}"
 UI:          ${uiUrl(s, id)}
+             (one-time link, valid 15 minutes; \`open --swarm ${id}\` prints a fresh one)
 Your board:  ${coord} <command>   (you are "coordinator")
 Plan file:   ${tilde(p.plan)}
 Next: add workers with \`${coord} add --name <name> <<'EOF' ... brief ... EOF\`, spawn each with the Agent call it prints,
@@ -561,6 +577,7 @@ async function cmdAdd(p, as, o) {
     ...(workspace === 'branch' ? ['isolation: "worktree"'] : []),
     'run_in_background: true',
   ];
+  if (msg.reopened) await ensureServer(); // the server may have exited while the swarm was finished
   if (msg.reopened) console.log('This add reopened the finished swarm (the monitor is active again; post [done] to finish).');
   console.log(`Added ${name} (${role}, workspace ${workspace}); brief posted as #${msg.seq}.
 Spawn it now with the Agent tool (batch all spawns in one message):
@@ -646,6 +663,7 @@ async function cmdPost(p, as, o) {
   requireMember(p, as);
   const msg = post(p, as, readText(o, 'text'), typeof o.channel === 'string' ? o.channel : 'main');
   touch(p, as);
+  if (msg.reopened) await ensureServer(); // the server may have exited while the swarm was finished
   const swarm = readJSON(p.swarm);
   const note = as !== 'coordinator' ? '' : swarm.done ? '; swarm marked finished' : msg.reopened ? '; this reopened the finished swarm (the monitor is active again; post [done] to finish)' : '';
   console.log(`posted #${msg.seq}${msg.to.length ? ` → ${msg.to.map((n) => `@${n}`).join(' ')}` : ' (no one woken)'}${note}`);
@@ -956,6 +974,13 @@ async function cmdOpen(o) {
   console.log(uiUrl(await ensureServer(), p.id));
 }
 
+async function cmdStop() {
+  const s = readJSON(SERVER_FILE);
+  if (!s?.pid || !isServer(s.pid)) return console.log('no UI server is running');
+  await stopPid(s.pid);
+  console.log(`stopped the UI server and monitor (pid ${s.pid}); \`open --swarm <id>\` starts it again`);
+}
+
 function listSwarms() {
   let dirs = [];
   try {
@@ -1081,6 +1106,12 @@ function boardSummary(board) {
   return { last, mentioned, briefs, shots, asks };
 }
 
+const safeEq = (a, b) => {
+  const x = Buffer.from(typeof a === 'string' ? a : '');
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
+
 async function handle(req, res, token) {
   // DNS rebinding guard: a page on evil.example resolving to 127.0.0.1 sends Host: evil.example, so only
   // the loopback names this server is reached by are served. Every read endpoint relies on this.
@@ -1092,8 +1123,31 @@ async function handle(req, res, token) {
   if (u.pathname === '/' || u.pathname === '/index.html') {
     return send(res, 200, fs.readFileSync(UI), { 'Content-Type': 'text/html; charset=utf-8' });
   }
-  if (u.pathname === '/api/swarms') return send(res, 200, { swarms: listSwarms() });
   if (!u.pathname.startsWith('/api/')) return send(res, 404, 'not found');
+  // A browser POST always carries Origin; one from another site (or another localhost port) is refused.
+  const origin = req.headers.origin;
+  if (req.method === 'POST' && origin && origin !== `http://${req.headers.host}`) return send(res, 403, { error: 'forbidden' });
+  if (u.pathname === '/api/pair' && req.method === 'POST') {
+    // Single use: of two racing trades, only the one whose unlink succeeds gets the token.
+    const code = String(req.headers['x-swarm-pair'] || '');
+    let fresh = false;
+    if (/^[0-9a-f]{32}$/.test(code)) {
+      try {
+        const f = path.join(PAIR_DIR, code);
+        fresh = now() - fs.statSync(f).mtimeMs < PAIR_MS;
+        fs.unlinkSync(f);
+      } catch {
+        fresh = false;
+      }
+    }
+    return fresh ? send(res, 200, { token }) : send(res, 403, { error: 'expired' });
+  }
+  // Every other endpoint, reads included, needs the token: the board, plans and screenshots are the
+  // user's data, and other local users and processes can reach 127.0.0.1 too. <img> cannot send headers,
+  // so /api/file alone also takes it as ?t=.
+  const given = req.headers['x-swarm-token'] || (u.pathname === '/api/file' ? q.get('t') : '');
+  if (!safeEq(given, token)) return send(res, 401, { error: 'locked' });
+  if (u.pathname === '/api/swarms') return send(res, 200, { swarms: listSwarms() });
   let p;
   try {
     p = paths(q.get('swarm'));
@@ -1146,8 +1200,6 @@ async function handle(req, res, token) {
     return send(res, 200, fs.readFileSync(real), { 'Content-Type': type });
   }
   if (u.pathname === '/api/post' && req.method === 'POST') {
-    const origin = req.headers.origin;
-    if (req.headers['x-swarm-token'] !== token || (origin && origin !== `http://${req.headers.host}`)) return send(res, 403, { error: 'forbidden' });
     // Bytes first, decoded once: a multibyte character split across chunks must not become U+FFFD.
     const chunks = [];
     let size = 0;
@@ -1172,9 +1224,11 @@ async function cmdServe(o) {
   if (prev?.pid && prev.pid !== process.pid && isServer(prev.pid)) fail(`a swarm server already runs for ${ROOT} (pid ${prev.pid}, port ${prev.port}); stop that pid first`);
   // The token survives restarts, so open tabs and stored tokens keep working; server.json is owner-only.
   const token = /^[0-9a-f]{32}$/.test(prev?.token) ? prev.token : crypto.randomBytes(16).toString('hex');
+  let lastHit = now();
   const server = http.createServer((req, res) => {
+    lastHit = now();
     handle(req, res, token).catch((e) => {
-      console.error(new Date().toISOString(), req.url, e.stack || e);
+      console.error(new Date().toISOString(), req.url.replace(/([?&]t=)[^&]*/, '$1redacted'), e.stack || e);
       if (!res.headersSent) send(res, 500, { error: e.message });
     });
   });
@@ -1192,20 +1246,29 @@ async function cmdServe(o) {
   console.log(new Date().toISOString(), `swarm UI on http://127.0.0.1:${port}/ (pid ${process.pid})`);
   setInterval(monitorTick, 10000);
   monitorTick();
+  // Not a resident service: with every swarm finished and no page or command calling for IDLE_EXIT_MS, it
+  // exits. start, open and any post that reopens a swarm start it again.
+  const idleMs = +process.env.SWARM_IDLE_EXIT_MS || 30 * 60000;
+  setInterval(() => {
+    if (now() - lastHit < idleMs || listSwarms().some((s) => !s.done)) return;
+    console.log(new Date().toISOString(), 'no active swarm and no requests; exiting');
+    process.exit(0);
+  }, Math.min(60000, idleMs));
 }
 
 // ---------- main ----------
 
 const HELP = `usage: swarm.mjs <command> [--swarm ID --as NAME] ...
   start --title T [--cwd DIR]     create a swarm (you become coordinator) and start the UI server
-  open --swarm ID                 print the UI URL (starts the server if needed)
+  open --swarm ID                 print a one-time UI link (starts the server if needed)
   list                            list swarms
   add --name N [--role worker|verifier] [--model M] [--workspace inherit|branch] [--wake mentions|any] [--channels a,b] [--fork] <<brief
   join | post TEXT [--channel c] | read [...] | wait [--since N] [--any] [--timeout S, 0 = forever]
   status | act TEXT | kill --name N | model --name N --model M | title TEXT
   land [--name a,b] [--dry-run]   coordinator: merge branch members' commits into the swarm's checkout
   channel create|subscribe|unsubscribe|archive NAME [--name member] | channel list
-  serve [--port P]                run the UI server and stall monitor in the foreground`;
+  serve [--port P]                run the UI server and stall monitor in the foreground
+  stop                            stop the UI server and monitor`;
 
 async function main() {
   const o = parseArgs(process.argv.slice(2));
@@ -1214,6 +1277,7 @@ async function main() {
   if (cmd === 'start') return cmdStart(o);
   if (cmd === 'serve') return cmdServe(o);
   if (cmd === 'open') return cmdOpen(o);
+  if (cmd === 'stop') return cmdStop();
   if (cmd === 'list') return console.log(listSwarms().map((s) => `${s.id}  ${s.done ? 'finished' : 'active  '}  ${s.posts} posts  ${s.title}`).join('\n') || '(no swarms)');
   const p = paths(o.swarm);
   loadSwarm(p);
