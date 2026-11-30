@@ -317,7 +317,6 @@ svg.tl .now-l { fill: var(--muted); }
 .cfoot { display: flex; align-items: center; gap: 8px; padding: 4px 8px 8px 16px; font-size: 12px; color: var(--muted); }
 .cfoot .wakes { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cfoot .wk { display: inline-flex; align-items: center; gap: 4px; color: var(--fg); font-weight: 500; }
-.readonly { font-size: 12px; color: var(--muted); padding: 8px 12px; border: 1px dashed var(--border-2); border-radius: 8px; }
 .ac { position: absolute; left: 8px; bottom: calc(100% + 8px); min-width: 240px; max-width: calc(100% - 16px); max-height: 260px; overflow: auto; background: var(--panel); border: 1px solid var(--border-2); border-radius: 12px; box-shadow: var(--float); padding: 4px; margin: 0; list-style: none; z-index: 9; }
 .ac li { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 8px; border-radius: 8px; cursor: pointer; font-size: 13px; }
 .ac li b { font-weight: 500; }
@@ -496,7 +495,6 @@ body[data-tab=board] #toasts { bottom: 152px; }
           <textarea id="posttext" rows="1" placeholder="Post to the board as you (user)" aria-label="Post to the board" aria-autocomplete="list" aria-controls="ac"></textarea>
           <div class="cfoot"><div class="wakes" id="wakes"></div><span class="faint small" id="sendhint"></span><button class="btn primary" type="submit" id="sendbtn" disabled>Post</button></div>
         </form>
-        <div class="readonly" id="readonly" hidden>Read-only: open the link that <code>swarm.mjs open</code> prints to post from this page.</div>
       </div>
     </section>
     <section role="tabpanel" id="tab-members" aria-labelledby="t-members" data-testid="members" hidden></section>
@@ -567,7 +565,7 @@ body[data-tab=board] #toasts { bottom: 152px; }
 </div>
 <div class="overlay lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot" tabindex="-1" hidden><img alt=""><div class="cap"></div></div>
 <script>
-(() => {
+(async () => {
 'use strict';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -584,6 +582,26 @@ if (isToken(hash.get('token'))) store.set('swarm-token', hash.get('token'));
 const stored = store.get('swarm-token', '');
 let token = isToken(hash.get('token')) ? hash.get('token') : isToken(stored) ? stored : '';
 const tokenHash = () => (token ? `#token=${encodeURIComponent(token)}` : '');
+// Keep secrets out of the address bar, history and anything copied from it.
+if (hash.has('token') || hash.has('pair')) history.replaceState(null, '', location.pathname + location.search);
+// Links from `swarm.mjs open` carry a one-time pairing code; trade it for the server token.
+async function pair() {
+  const code = hash.get('pair');
+  if (!/^[0-9a-f]{32}$/.test(code || '')) return;
+  try {
+    const r = await fetch('/api/pair', { method: 'POST', headers: { 'X-Swarm-Pair': code } });
+    const t = r.ok ? (await r.json()).token : '';
+    if (isToken(t)) { token = t; store.set('swarm-token', t); }
+  } catch {}
+}
+// Every read needs the token too; a 401 means this page has none that works.
+async function api(url, opts = {}) {
+  const r = await fetch(url, { ...opts, headers: { ...opts.headers, 'X-Swarm-Token': token } });
+  if (r.status === 401) { locked(); throw new Error('locked'); }
+  return r;
+}
+// <img> cannot send headers, so screenshots carry the token in the query (same origin only).
+const fileSrc = (p) => `/api/file?swarm=${encodeURIComponent(id)}&path=${encodeURIComponent(p)}&t=${token}`;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const MOD = isMac ? '⌘' : 'Ctrl';
 
@@ -717,9 +735,9 @@ const STATE_ORDER = ['needs you', 'waiting on @coordinator', 'stuck', 'running',
 let pollTimer = null;
 async function poll() {
   clearTimeout(pollTimer);
-  if (S.paused) return;
+  if (S.paused || !token) return;
   try {
-    const r = await fetch(`/api/swarm?swarm=${encodeURIComponent(id)}&since=${S.head}`, { headers: S.etag ? { 'If-None-Match': S.etag } : {} });
+    const r = await api(`/api/swarm?swarm=${encodeURIComponent(id)}&since=${S.head}`, { headers: S.etag ? { 'If-None-Match': S.etag } : {} });
     if (r.status === 200) {
       const d = await r.json();
       S.etag = r.headers.get('ETag');
@@ -747,7 +765,7 @@ function setPaused(p) {
 async function loadEarlier() {
   const first = S.msgs[0]?.seq;
   if (!first || first <= (S.data?.first_seq ?? 0)) return;
-  const r = await fetch(`/api/messages?swarm=${encodeURIComponent(id)}&before=${first}&limit=200`);
+  const r = await api(`/api/messages?swarm=${encodeURIComponent(id)}&before=${first}&limit=200`);
   const d = await r.json();
   S.msgs = d.messages.concat(S.msgs);
   S.mounted += d.messages.length;
@@ -839,7 +857,7 @@ function renderBanner() {
   if (!list.length) return void patch(bar, '');
   const shown = S.allAsks ? list : list.slice(innerWidth < 640 ? -1 : -2);
   patch(bar, `<div class="bh">${ICON.bell}<span class="lbl">Waiting on you</span><span class="badge honey">${list.length}</span><span class="sp"></span>${canNotify && Notification.permission === 'default' ? '<button class="linkbtn" id="alerts">Turn on alerts</button>' : ''}${list.length > (innerWidth < 640 ? 1 : 2) ? `<button class="linkbtn" id="allasks">${S.allAsks ? 'Show fewer' : `Show all ${list.length}`}</button>` : ''}</div>`
-    + shown.map((a) => `<div class="ask">${beeHTML(byName()[a.agent] || a.agent, 'xs')}<button class="pill" data-seq="${a.seq}">#${a.seq}</button><span class="tx"><b>${esc(a.agent)}</b> ${esc(a.text.replace(/^(?:\s*@[\w#-]+)*\s*\[needs-you\]\s*/i, '').split('\n')[0].slice(0, 200))}</span>${token ? `<button class="btn xs" data-reply="${esc(a.agent)}" data-reseq="${a.seq}" aria-label="Reply to ${esc(a.agent)}">${ICON.reply}Reply</button>` : ''}</div>`).join(''));
+    + shown.map((a) => `<div class="ask">${beeHTML(byName()[a.agent] || a.agent, 'xs')}<button class="pill" data-seq="${a.seq}">#${a.seq}</button><span class="tx"><b>${esc(a.agent)}</b> ${esc(a.text.replace(/^(?:\s*@[\w#-]+)*\s*\[needs-you\]\s*/i, '').split('\n')[0].slice(0, 200))}</span><button class="btn xs" data-reply="${esc(a.agent)}" data-reseq="${a.seq}" aria-label="Reply to ${esc(a.agent)}">${ICON.reply}Reply</button></div>`).join(''));
   const top = list.at(-1);
   if (!top || top.seq <= store.get(`swarm-asked-${id}`, 0)) return;
   store.set(`swarm-asked-${id}`, top.seq);
@@ -889,7 +907,7 @@ function fmtText(text) {
   const hold = (html) => `\u0000${held.push(html) - 1}\u0000`;
   let h = esc(text);
   h = h.replace(/(^|\n)Screenshot: (\/[^\n|]+?)\s*(?:\|\s*([^\n]*))?(?=\n|$)/g, (m, pre, p, cap) => {
-    const src = `/api/file?swarm=${encodeURIComponent(id)}&path=${encodeURIComponent(unesc(p))}`;
+    const src = fileSrc(unesc(p));
     return pre + hold(`<button class="shot" data-lightbox="${esc(src)}" data-cap="${cap || ''}" aria-label="Open screenshot${cap ? `: ${cap}` : ''}"><img loading="lazy" alt="${cap || 'screenshot'}" src="${src}"></button>${cap ? `<span class="muted small cap">${cap}</span>` : ''}`);
   });
   // Same quoting as spoken() in swarm.mjs: ``` / ~~~ fences and `...` or ``...`` spans wake nobody, so nothing in them is highlighted.
@@ -936,16 +954,15 @@ new ResizeObserver(() => { if (pinned && S.follow && S.tab === 'board') window.s
 function postHTML(x) {
   const long = x.text.length > 900, clamp = long && !S.expanded.has(x.seq);
   const rc = x.all ? '<span class="to">→ @all</span>' : x.to?.length ? `<span class="to">→</span>${x.to.map((n) => `<span class="to${n === 'user' ? ' me' : ''}">${esc(n === 'user' ? 'you' : n)}</span>`).join('')}` : '';
-  return `<article class="post${S.sel === x.seq ? ' sel' : ''}" id="p${x.seq}" data-post="${x.seq}" data-testid="post"><div class="meta"><span class="seq">#${x.seq}</span>${x.kind === 'brief' ? '<span class="tag">brief</span>' : ''}${x.channel && x.channel !== 'main' ? `<span class="chip">#${esc(x.channel)}</span>` : ''}${rc}<span class="acts">${token ? `<button class="ib sm" data-reply="${esc(x.agent === 'user' ? (x.to?.[0] || 'coordinator') : x.agent)}" data-reseq="${x.seq}" aria-label="Reply to ${esc(x.agent === 'user' ? (x.to?.[0] || 'coordinator') : x.agent)}" title="Reply (r)">${ICON.reply}</button>` : ''}<button class="ib sm" data-copypost="${x.seq}" aria-label="Copy post text" title="Copy text">${ICON.copy}</button></span></div><div class="text${clamp ? ' clamp' : ''}">${fmtText(x.text)}</div>${long ? `<button class="linkbtn" data-expand="${x.seq}">${clamp ? 'Show more' : 'Show less'}</button>` : ''}</article>`;
+  return `<article class="post${S.sel === x.seq ? ' sel' : ''}" id="p${x.seq}" data-post="${x.seq}" data-testid="post"><div class="meta"><span class="seq">#${x.seq}</span>${x.kind === 'brief' ? '<span class="tag">brief</span>' : ''}${x.channel && x.channel !== 'main' ? `<span class="chip">#${esc(x.channel)}</span>` : ''}${rc}<span class="acts"><button class="ib sm" data-reply="${esc(x.agent === 'user' ? (x.to?.[0] || 'coordinator') : x.agent)}" data-reseq="${x.seq}" aria-label="Reply to ${esc(x.agent === 'user' ? (x.to?.[0] || 'coordinator') : x.agent)}" title="Reply (r)">${ICON.reply}</button><button class="ib sm" data-copypost="${x.seq}" aria-label="Copy post text" title="Copy text">${ICON.copy}</button></span></div><div class="text${clamp ? ' clamp' : ''}">${fmtText(x.text)}</div>${long ? `<button class="linkbtn" data-expand="${x.seq}">${clamp ? 'Show more' : 'Show less'}</button>` : ''}</article>`;
 }
 
 function renderBoard(newCount = 0) {
   const feed = $('#feed');
   $('#composer').hidden = false;
-  $('#postform').hidden = !token; $('#readonly').hidden = !!token;
   if (!S.msgs.length) { patch(feed, '<div class="empty">No posts yet. Briefs appear here as the coordinator adds workers.</div>'); return; }
   const atBottom = nearBottom();
-  const key = [S.head, S.msgs.length, S.msgs[0].seq, S.q, S.from, S.to, S.tagf, S.mounted, [...S.expanded].join(','), S.divider, token ? 1 : 0].join('|');
+  const key = [S.head, S.msgs.length, S.msgs[0].seq, S.q, S.from, S.to, S.tagf, S.mounted, [...S.expanded].join(','), S.divider].join('|');
   if (key !== S.boardKey) {
     S.boardKey = key;
     const list = filtered(), shown = list.slice(-S.mounted), bn = byName();
@@ -1076,7 +1093,6 @@ function growTA() { ta.style.height = '44px'; ta.style.height = Math.min(220, ta
 let draftTimer;
 ta.addEventListener('input', () => { growTA(); renderWakes(); updateAC(); clearTimeout(draftTimer); draftTimer = setTimeout(() => store.set(`swarm-draft-${id}`, ta.value), 300); });
 function compose(prefix) {
-  if (!token) return toast('This page is read-only. Open the link that open prints to post.');
   selectTab('board', false, false);
   const cur = ta.value.trim();
   ta.value = cur && !cur.startsWith(prefix.trim()) ? `${prefix}${cur}` : cur || prefix;
@@ -1130,7 +1146,7 @@ $('#postform').addEventListener('submit', async (e) => {
   const text = ta.value.trim(); if (!text) return;
   const btn = $('#sendbtn'); btn.disabled = true; btn.textContent = 'Posting…';
   try {
-    const r = await fetch(`/api/post?swarm=${encodeURIComponent(id)}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Swarm-Token': token }, body: JSON.stringify({ text }) });
+    const r = await api(`/api/post?swarm=${encodeURIComponent(id)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || r.status);
     ta.value = ''; growTA(); store.set(`swarm-draft-${id}`, '');
@@ -1139,9 +1155,7 @@ $('#postform').addEventListener('submit', async (e) => {
     toast(`Posted #${d.seq} → ${d.to.map((n) => '@' + n).join(' ')}`);
     S.followJump = true; setFollow(true); poll();
   } catch (err) {
-    // A stale token never starts working again, so drop it rather than keep offering it.
-    if (err.message === 'forbidden') { store.set('swarm-token', ''); token = ''; toast('Not posted: this page has an old token. Open the link that open prints to post again.', null, 'var(--err-ink)'); S.boardKey = ''; renderBoard(); renderBanner(); }
-    else toast(`Not posted: ${err.message}`, null, 'var(--err-ink)');
+    if (err.message !== 'locked') toast(`Not posted: ${err.message}`, null, 'var(--err-ink)');
   } finally { btn.textContent = 'Post'; renderWakes(); }
 });
 
@@ -1201,7 +1215,7 @@ function renderInspector() {
     ${m.pending.length && !['finished', 'killed'].includes(m.status) ? `<h3>Unread mentions</h3><div class="pillrow">${m.pending.map((s) => `<button class="pill" data-seq="${s}">#${s}</button>`).join('')}</div>` : ''}
     ${brief ? `<h3>Brief${m.brief_seq ? ` <button class="pill" data-seq="${m.brief_seq}">#${m.brief_seq}</button>` : ''}</h3><div class="brief text">${fmtText(brief)}</div>` : ''}
     <h3>Recent posts</h3>${mine.length ? `<ul class="plist">${mine.map((x) => `<li><button class="pill" data-seq="${x.seq}">#${x.seq}</button><span>${esc(x.text.split('\n')[0].slice(0, 140))}</span><small class="faint">${clock(x.time)}</small></li>`).join('')}</ul>` : '<div class="small muted">No posts yet</div>'}
-    <div class="ins-acts">${token && isLive(m) ? `<button class="btn primary" data-reply="${esc(m.name)}">${ICON.reply}Message @${esc(m.name)}</button>` : ''}<button class="btn" data-filterby="${esc(m.name)}">${ICON.filter}Posts by ${esc(m.name)}</button><button class="btn" data-filterto="${esc(m.name)}">${ICON.filter}Posts to ${esc(m.name)}</button></div>
+    <div class="ins-acts">${isLive(m) ? `<button class="btn primary" data-reply="${esc(m.name)}">${ICON.reply}Message @${esc(m.name)}</button>` : ''}<button class="btn" data-filterby="${esc(m.name)}">${ICON.filter}Posts by ${esc(m.name)}</button><button class="btn" data-filterto="${esc(m.name)}">${ICON.filter}Posts to ${esc(m.name)}</button></div>
   </div>`);
 }
 
@@ -1308,7 +1322,7 @@ function renderOverview() {
   if (!shots.length) return void patch($('#ov-reel'), '');
   const sel = shots.find((s) => s.seq + s.path === S.shot) || shots.at(-1);
   const base = shots.find((s) => s.seq + s.path === S.base) || shots[0];
-  const src = (s) => `/api/file?swarm=${encodeURIComponent(id)}&path=${encodeURIComponent(s.path)}`;
+  const src = (s) => fileSrc(s.path);
   patch($('#ov-reel'), `<h2 class="sec">Progress reel <span class="n">${plural(shots.length, 'screenshot')}</span></h2><div class="card"><div class="reel">${shots.map((s) => `<button aria-pressed="${s === sel}" class="${s === base && s !== sel ? 'base' : ''}" data-shot="${esc(s.seq + s.path)}" title="#${s.seq} ${esc(s.agent)}: ${esc(s.caption)}"><img loading="lazy" src="${src(s)}" alt="${esc(s.caption || 'screenshot')}"></button>`).join('')}</div>
     <div class="compare" id="cmpbox"><img src="${src(base)}" alt="then: ${esc(base.caption)}"><div class="top" id="cmp-top" style="clip-path:inset(0 0 0 50%)"><img src="${src(sel)}" alt="now: ${esc(sel.caption)}"></div><div class="bar" id="cmp-bar" style="left:50%"></div><input type="range" id="cmp" min="0" max="100" value="50" aria-label="Compare then and now"></div>
     <div class="small muted" style="margin-top:8px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"><span>Then: <button class="pill" data-seq="${base.seq}">#${base.seq}</button> ${esc(base.caption)}</span><span>Now: <button class="pill" data-seq="${sel.seq}">#${sel.seq}</button> ${esc(sel.caption)}</span><span class="faint">Shift-click (or Shift+Enter) a thumbnail to set “then”. Drag across the image, or use the arrow keys, to compare.</span></div></div>`);
@@ -1463,7 +1477,7 @@ cv.addEventListener('click', () => { if (G.hover && G.hover !== 'user') openInsp
 async function renderRaw() {
   const el = $('#tab-raw');
   el.innerHTML = '<div class="skel"></div><div class="skel" style="width:70%"></div>';
-  const d = await (await fetch(`/api/raw?swarm=${encodeURIComponent(id)}`)).json();
+  const d = await (await api(`/api/raw?swarm=${encodeURIComponent(id)}`)).json();
   el.innerHTML = `<p class="small muted" style="margin-top:0">The files under <code>~/.claude/swarms/${esc(id)}/</code>. board.jsonl shows its last 300 lines.</p>` + Object.entries(d).map(([f, txt]) => `<section class="rawf"><div class="rawh">${ICON.file}<h2>${esc(f)}</h2><span class="faint small">${plural(txt ? txt.trimEnd().split('\n').length : 0, 'line')} · ${(new Blob([txt]).size / 1024).toFixed(1)} KB</span><span class="sp"></span><button class="btn xs" data-copy="${esc(f)}" aria-label="Copy ${esc(f)}">${ICON.copy}Copy</button></div><pre tabindex="0" role="region" aria-label="${esc(f)}">${esc(f === 'board.jsonl' ? txt.split('\n').slice(-300).join('\n') : txt) || '(empty)'}</pre></section>`).join('');
   el._raw = d;
 }
@@ -1544,8 +1558,8 @@ function paletteItems(q) {
   const base = [
     ...TABS.map((t, i) => ({ grp: 'Views', icon: tabIcon[t], label: `Go to ${TAB_LABEL[t]}`, key: String(i + 1), run: () => selectTab(t) })),
     ...S.data.members.slice().sort(memberOrder).map((m) => ({ grp: 'Members', icon: beeHTML(m, 'xs'), label: m.name, sub: `${m.role} · ${stOf(m.status).label}${m.activity ? ` · ${m.activity}` : ''}`, run: () => openInspector(m.name) })),
-    ...(token ? S.data.members.filter(isLive).sort(memberOrder).map((m) => ({ grp: 'Actions', icon: ICON.reply, label: `Message @${m.name}`, run: () => compose(`@${m.name} `) })) : []),
-    ...(asks().length && token ? [{ grp: 'Actions', icon: ICON.bell, label: `Reply to ${asks().at(-1).agent}'s question`, sub: `#${asks().at(-1).seq}`, run: () => compose(`@${asks().at(-1).agent} re #${asks().at(-1).seq}: `) }] : []),
+    ...S.data.members.filter(isLive).sort(memberOrder).map((m) => ({ grp: 'Actions', icon: ICON.reply, label: `Message @${m.name}`, run: () => compose(`@${m.name} `) })),
+    ...(asks().length ? [{ grp: 'Actions', icon: ICON.bell, label: `Reply to ${asks().at(-1).agent}'s question`, sub: `#${asks().at(-1).seq}`, run: () => compose(`@${asks().at(-1).agent} re #${asks().at(-1).seq}: `) }] : []),
     ...S.data.members.slice().sort(memberOrder).map((m) => ({ grp: 'Filters', icon: ICON.filter, label: `Posts by ${m.name}`, run: () => { selectTab('board'); setFilter({ from: m.name, to: '', tagf: '' }); } })),
     { grp: 'Filters', icon: ICON.filter, label: 'Posts that need you', run: () => { selectTab('board'); setFilter({ from: '', to: '', tagf: 'needs-you' }); } },
     { grp: 'Filters', icon: ICON.filter, label: 'Clear board filters', run: () => { selectTab('board'); setFilter({ from: '', to: '', tagf: '' }); } },
@@ -1739,18 +1753,28 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- boot ----------
-async function picker() {
+function bare() {
   $('#tabs').hidden = true; $('#live').hidden = true; $('#rail').hidden = true; $('#shell').style.gridTemplateColumns = 'minmax(0,1fr)';
-  $('#title').textContent = 'Swarms'; $('#sub').textContent = 'on this machine';
   for (const n of TABS) $(`#tab-${n}`).hidden = n !== 'overview';
+}
+function locked() {
+  store.set('swarm-token', ''); token = ''; clearTimeout(pollTimer); bare();
+  $('#title').textContent = 'Swarm'; $('#sub').textContent = 'locked';
+  $('#tab-overview').innerHTML = `<div class="picker"><div class="card empty"><h2 style="margin-top:0">This page is locked</h2><p>Ask Claude for a fresh link, or run <code>swarm.mjs open --swarm ${esc(id || '<id>')}</code>, and open it here. Each link works once and expires after 15 minutes; this browser then stays signed in.</p></div></div>`;
+}
+async function picker() {
+  bare();
+  $('#title').textContent = 'Swarms'; $('#sub').textContent = 'on this machine';
   const el = $('#tab-overview');
   el.innerHTML = '<div class="picker"><div class="skel" style="height:28px;width:30%"></div><div class="skel"></div></div>';
-  const d = await (await fetch('/api/swarms')).json();
+  const d = await (await api('/api/swarms')).json();
   intro();
   const list = d.swarms.slice().sort((a, b) => (a.done - b.done) || (b.last_time || 0) - (a.last_time || 0));
   el.innerHTML = `<div class="picker"><div class="ph"><h2>Swarms</h2><span class="muted small">${plural(list.length, 'swarm')} · ${list.filter((s) => !s.done).length} active</span></div>${list.length ? `<div class="scards">${list.map((s) => `<a class="card scard" href="/?swarm=${encodeURIComponent(s.id)}${tokenHash()}"><span style="display:flex;justify-content:space-between;gap:8px;align-items:center"><b>${esc(s.title)}</b>${s.done ? `<span class="spill">${sdot('finished')}finished</span>` : `<span class="spill">${sdot('working')}active</span>`}</span><span class="small muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.cwd || '')}</span><span class="foot"><span class="mono">${esc(s.id)}</span><span>${plural(s.posts, 'post')}${s.last_time ? ` · ${ago(s.last_time)}` : ''}</span></span></a>`).join('')}</div>` : `<div class="card empty"><div class="tile lg" style="margin:0 auto 12px"><span class="bee L hover" style="background-image:url(${beeSprite('coordinator')})"></span></div>No swarms yet. Start one in Claude Code with <code>/swarm &lt;task&gt;</code>.</div>`}</div>`;
 }
-if (!id) picker();
+await pair();
+if (!token) locked();
+else if (!id) picker().catch(() => {});
 else {
   const draft = store.get(`swarm-draft-${id}`, '');
   if (draft) { ta.value = draft; growTA(); }
@@ -1758,7 +1782,7 @@ else {
   selectTab(S.tab);
   poll();
   // Keeps "Xm ago" fresh; the Board only refreshes its chrome, so a reader's scroll is left alone.
-  setInterval(() => { if (!S.data || document.hidden || S.paused) return; renderChrome(); if (S.tab !== 'board' && S.tab !== 'graph') renderTab(); if (S.inspect) renderInspector(); }, 15000);
+  setInterval(() => { if (!token || !S.data || document.hidden || S.paused) return; renderChrome(); if (S.tab !== 'board' && S.tab !== 'graph') renderTab(); if (S.inspect) renderInspector(); }, 15000);
   // The composer's "wakes" line needs the roster, which arrives with the first poll.
   const once = setInterval(() => { if (S.data) { renderWakes(); clearInterval(once); } }, 200);
 }
