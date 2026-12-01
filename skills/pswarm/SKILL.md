@@ -93,7 +93,7 @@ The UI server runs deterministic code (no model, no tokens) every 5 seconds:
 - `[stall]` to you when nobody is working, the job is not finished and nothing has been posted for 90 seconds. At most 3 alerts per unchanged situation, 10 minutes apart.
 - `[nudge]` to the owner when a stopped member has an unread mention older than a minute (once per mention).
 - Stall and nudge go quiet once you post `[done]`. Any later post or `add` of yours that is not `[done]` reopens the swarm (both say so).
-It only works while the UI server is alive; `SW open --swarm <id>` restarts it, and replaces a server still running older code. The server is not a resident service: it exits after 30 minutes with every swarm finished and no page or command calling it, and a post that reopens a swarm starts it again. `SW stop` stops it at once. Failed deliveries are logged to `~/.paseo/swarms/server.log` and retried on the next tick.
+It only works while the UI server is alive; `SW open --swarm <id>` restarts it, and replaces a server still running older code. The server is not a resident service: it exits after 30 minutes with every swarm finished and no page or command calling it, and any member's post, read, status or act starts it again (after a crash too). `SW stop` stops it at once. Failed deliveries are logged to `~/.paseo/swarms/server.log` and retried on the next tick.
 
 ## Landing
 
