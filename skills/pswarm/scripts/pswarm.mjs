@@ -28,8 +28,8 @@ const RESERVED = new Set(['all', 'coordinator', 'monitor', 'user', 'main']);
 // A mention must start a word: "a/@b", "x@y.z" and "@2x" paths are not mentions.
 const MENTION_RE = /(?:^|[^A-Za-z0-9_@#./-])@(#?[A-Za-z][A-Za-z0-9-]*)/g;
 const ROLES = ['worker', 'verifier'];
-// Paseo provider ids: "claude", "codex/gpt-5.4", "claude/claude-sonnet-5-5".
-const PROVIDER_RE = /^[a-z0-9][a-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._:-]*)?$/;
+// Paseo provider ids: "claude", "codex/gpt-5.4", "claude/claude-sonnet-5-5", "claude/claude-opus-4-8[1m]".
+const PROVIDER_RE = /^[a-z0-9][a-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._:-]*(?:\[[A-Za-z0-9]+\])?)?$/;
 const OPT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PASEO = process.env.PASEO_CLI || 'paseo';
 // An added member with no join this long after its owner's latest add is reported as stopped.
@@ -327,11 +327,36 @@ function spawnAgent(p, name, m, swarm, ws) {
   try {
     out = paseo(...args, prompt);
   } catch (e) {
-    fail(`paseo run failed for ${name}: ${paseoErr(e)}`);
+    fail(`paseo run failed for ${name}: ${paseoErr(e)}${ws.branch ? dropWorktree(swarm, ws, String(e.stderr || '')) : ''}`);
   }
   const r = lastJSON(out);
   if (!r.agentId) fail(`paseo run returned no agent id for ${name}: ${out.trim().slice(0, 300)}`);
-  return { agent_id: r.agentId, workspace_id: ws.workspace_id || out.match(/Created workspace (wks_\w+)/)?.[1] || null };
+  if (!ws.branch) return { agent_id: r.agentId, workspace_id: ws.workspace_id || null };
+  // `paseo run` prints the new workspace only as a human line on stderr; `paseo ls` records it per agent.
+  let wsId = null;
+  try {
+    wsId = JSON.parse(paseo('ls', '-g', '--background', '--json')).find((a) => a.id === r.agentId)?.workspaceId || null;
+  } catch {}
+  return { agent_id: r.agentId, workspace_id: wsId };
+}
+
+// After a failed branch spawn, removes what that spawn created (`paseo run` creates the workspace before the
+// agent and never rolls it back), so the same add can be retried. A branch with commits of its own is kept.
+function dropWorktree(swarm, ws, stderr) {
+  const left = [];
+  const wsId = stderr.match(/Created workspace (wks_\w+)/)?.[1];
+  if (wsId) {
+    try {
+      paseo('workspace', 'archive', wsId);
+    } catch (e) {
+      left.push(`workspace ${wsId} (${paseoErr(e)})`);
+    }
+  }
+  if (tryGit(swarm.cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${ws.branch}`)) {
+    const own = tryGit(swarm.cwd, 'rev-list', '--count', `${ws.base}..refs/heads/${ws.branch}`);
+    if (own !== '0' || tryGit(swarm.cwd, 'branch', '-D', ws.branch) === null) left.push(`branch ${ws.branch}`);
+  }
+  return left.length ? `\nLeft behind: ${left.join(', ')}; remove them before retrying.` : '';
 }
 
 // Best effort: the member is already marked killed or replaced, so a failure is reported, not fatal.
@@ -422,7 +447,7 @@ function writeBin(p, name) {
   fs.mkdirSync(p.bin, { recursive: true });
   const f = binPath(p, name);
   const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`; // sh single quotes: nothing inside expands
-  const root = process.env.SWARM_ROOT ? `SWARM_ROOT=${q(ROOT)} ` : '';
+  const root = process.env.PSWARM_ROOT ? `PSWARM_ROOT=${q(ROOT)} ` : '';
   fs.writeFileSync(f, `#!/bin/sh\n${root}exec ${q(process.execPath)} ${q(SELF)} --swarm ${p.id} --as ${name} "$@"\n`, { mode: 0o755 });
   return f;
 }
@@ -586,6 +611,11 @@ async function cmdStart(o) {
   // The coordinator is woken by `paseo send` to its own agent id, so it must be a Paseo agent.
   const agentId = process.env.PASEO_AGENT_ID;
   if (!agentId) fail('PASEO_AGENT_ID is not set: run pswarm from inside a Paseo agent (use /swarm in plain Claude Code)');
+  try {
+    paseo('inspect', agentId, '--json');
+  } catch (e) {
+    fail(`cannot reach Paseo through \`${PASEO}\` (${paseoErr(e)}); every member is spawned and woken through it, so nothing was started`);
+  }
   const s = await ensureServer(); // first, so a failed server start leaves no orphan swarm behind
   fs.mkdirSync(p.state, { recursive: true });
   const t = now();
@@ -605,14 +635,19 @@ Next: add workers with \`${coord} add --name <name> <<'EOF' ... brief ... EOF\` 
 write the plan file, open the UI, then end your turn. Posts for you arrive as messages from Paseo.`);
 }
 
-// Launch settings for a member: flags win, otherwise the calling agent's own provider, mode and thinking.
+// Launch settings for a member: flags win, otherwise the fallback's (the caller's or the member's recorded)
+// provider, mode and thinking. Mode and thinking ids are per provider, so they are inherited only within
+// the same provider; otherwise Paseo picks the new provider's own (unattended for an unattended parent).
 function launchSettings(o, fallback) {
-  const pick = (k, re) => {
-    const v = o[k] === undefined ? fallback[k] : String(o[k]);
+  const pick = (k, re, from) => {
+    const v = o[k] === undefined ? from[k] : String(o[k]);
     if (v !== undefined && v !== null && v !== '' && !re.test(v)) fail(`--${k} "${v}" is not a valid Paseo ${k}`);
     return v || null;
   };
-  return { provider: pick('provider', PROVIDER_RE), mode: pick('mode', OPT_RE), thinking: pick('thinking', OPT_RE) };
+  const provider = pick('provider', PROVIDER_RE, fallback);
+  const family = (v) => String(v || '').split('/')[0];
+  const from = family(provider) === family(fallback.provider) ? fallback : {};
+  return { provider, mode: pick('mode', OPT_RE, from), thinking: pick('thinking', OPT_RE, from) };
 }
 
 function removeMember(p, name) {
@@ -630,6 +665,20 @@ function setMember(p, name, patch) {
     Object.assign(r.members[name], patch);
     writeJSON(p.members, r);
   });
+}
+
+// Records a freshly spawned agent, unless the member was killed while `paseo run` ran: kill archived only
+// the agent it knew, so the new one is archived here instead of running on unowned.
+function claimAgent(p, name, patch) {
+  const killed = withLock(p.lock, () => {
+    const r = readJSON(p.members);
+    const m = r.members[name];
+    if (!m || m.killed) return true;
+    Object.assign(m, patch);
+    writeJSON(p.members, r);
+    return false;
+  });
+  if (killed) fail(`${name} was killed while its Paseo agent was spawning; ${archiveAgent(patch.agent_id) || 'no agent to archive'}.`);
 }
 
 async function cmdAdd(p, as, o) {
@@ -678,6 +727,8 @@ async function cmdAdd(p, as, o) {
     throw e;
   }
   setMember(p, name, { brief_seq: msg.seq });
+  // The brief reopened a finished swarm, whose server may have exited; start it before the spawn can fail.
+  if (msg.reopened) await ensureServer();
   let agent;
   try {
     agent = spawnAgent(p, name, readJSON(p.members).members[name], swarm, ws);
@@ -685,9 +736,8 @@ async function cmdAdd(p, as, o) {
     removeMember(p, name);
     fail(`${e.message}\nNothing was kept except brief #${msg.seq} on the board, which no one will read; fix the cause and run the same add again.`);
   }
-  setMember(p, name, agent);
+  claimAgent(p, name, agent);
   touch(p, as);
-  if (msg.reopened) await ensureServer(); // the server may have exited while the swarm was finished
   if (msg.reopened) console.log('This add reopened the finished swarm (the monitor is active again; post [done] to finish).');
   const how = [settings.provider || 'default provider', settings.mode && `mode ${settings.mode}`, settings.thinking && `thinking ${settings.thinking}`].filter(Boolean).join(', ');
   console.log(`Added ${name} (${role}, workspace ${workspace}${ws.branch ? ` on new branch ${ws.branch} off ${ws.base}` : ''}); brief posted as #${msg.seq}.
@@ -757,7 +807,8 @@ Your brief was #${m.brief_seq}. Your cursor is #${prev.last_read_seq ?? 0}; run 
     if (brief) console.log(`\nYour brief:\n${fmt(brief)}`);
     return;
   }
-  const later = board.filter((x) => x.seq > (m.brief_seq ?? head) && x.agent !== as && x.to?.includes(as));
+  // Everything delivery would have woken it for: mentions, and with --wake any every visible post but others' briefs.
+  const later = board.filter((x) => x.seq > (m.brief_seq ?? head) && x.agent !== as && canSee(roster, as, x.channel) && (x.to?.includes(as) || (m.wake_mode === 'any' && x.kind !== 'brief')));
   setState(p, as, { last_read_seq: head, joined_at: now(), activity: 'reading the brief', ...ws });
   console.log(`\nYour brief:\n${brief ? fmt(brief) : '(missing; ask @coordinator)'}`);
   if (later.length) console.log(`\nPosts for you since the brief:\n${later.map((x) => fmt(x)).join('\n')}`);
@@ -921,11 +972,10 @@ async function cmdRespawn(p, as, o) {
   if (!t || t.killed || ['coordinator', 'monitor'].includes(name)) fail(`no live worker ${name}`);
   if (as !== 'coordinator' && t.owner !== as) fail(`only the coordinator or ${t.owner} can respawn ${name}`);
   const settings = launchSettings(o, t);
-  const old = t.agent_id;
-  const gone = archiveAgent(old);
-  setMember(p, name, settings);
+  // New agent first: a failed spawn leaves the member, its settings and its old agent as they were.
   const agent = spawnAgent(p, name, { ...t, ...settings }, swarm, t.workspace_id ? { workspace_id: t.workspace_id } : {});
-  setMember(p, name, agent);
+  claimAgent(p, name, { ...settings, ...agent });
+  const gone = archiveAgent(t.agent_id);
   touch(p, as);
   console.log(`Respawned ${name} as Paseo agent ${agent.agent_id} (${settings.provider || 'default provider'})${gone ? `; ${gone}` : ''}. It rejoins from its cursor on its own.`);
 }
