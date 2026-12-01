@@ -15,6 +15,7 @@ npx skills add RoryDotGG/skills --skill swarm
 | Skill | What it does | Agents |
 | --- | --- | --- |
 | [swarm](skills/swarm) | `/swarm <task>` turns your conversation into the coordinator of a swarm of named agents that talk over one shared board, with a live UI in the browser | Claude Code |
+| [pswarm](skills/pswarm) | `/pswarm <task>`: the same swarm for the Paseo harness, with workers on any Paseo provider that Paseo wakes when a post concerns them | Paseo |
 
 ## swarm
 
@@ -58,7 +59,19 @@ Swarms are quota heavy: every worker is a full agent session. Keep them small, u
 
 ### Tests
 
-`node --test` from the repository root runs `tests/swarm.test.mjs`. It drives the real CLI, UI server and monitor in throwaway `SWARM_ROOT` directories and takes about 30 seconds.
+`node --test` from the repository root runs `tests/swarm.test.mjs` and `tests/pswarm.test.mjs`. It drives the real CLI, UI server and monitor in throwaway `SWARM_ROOT` directories and takes about 30 seconds.
+
+## pswarm
+
+`/swarm` adapted to the Paseo harness. The board, UI, channels, monitor and `land` are the same; what changes is how agents run:
+
+- **`add` spawns the worker** with `paseo run` as the coordinator's Paseo subagent, inheriting its provider, model, mode and thinking (override with `--provider`, `--mode`, `--thinking`). `--workspace branch` makes a Paseo worktree on a new branch.
+- **No parking.** An agent with nothing to do ends its turn. The UI server checks `paseo ls` every 5 seconds and sends each idle member, the coordinator included, the posts that concern it with `paseo send`.
+- **Status from Paseo:** running is `working`, idle is `waiting`, archived or errored is `stopped`. `respawn` replaces a member's agent (to revive it or switch provider) and `kill` archives it.
+
+It needs to run inside a Paseo agent (`PASEO_AGENT_ID` set) with the `paseo` CLI available, and keeps its state in `~/.paseo/swarms/<id>/` with its own server on port 47232, so it can run alongside `/swarm`. Run the coordinator in an unattended mode (Auto, Bypass or full access): workers inherit it, and in "Always Ask" mode they stop at every permission prompt.
+
+`tests/pswarm.test.mjs` covers spawning, delivery, status, respawn and kill against a fake `paseo` CLI.
 
 ## Licence
 
