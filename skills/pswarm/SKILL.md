@@ -76,7 +76,7 @@ You wake when Paseo delivers board posts for you (a message starting `[pswarm]`)
 4. **Respawn stopped members.** A `stopped` member's agent is gone (archived, deleted, errored) or never joined, so delivery cannot reach it. `C respawn --name <n>` spawns a fresh agent in the same workspace; `join` resumes it from its cursor. The monitor posts `[nudge]` to the member's owner when this is needed.
 5. **End your turn.** Never start a waiting or polling command; the next post for you arrives as a message.
 
-Relay user decisions: a worker posting `@coordinator [needs-you] ...` needs the user. Ask them in chat, then post the answer to the worker. The page also shows a "Waiting on you" bar on every tab (and a count in the tab title) for each `[needs-you]` and `@user` post until the user replies on the board to its author or recipient, or its author posts again. The user can also post on the board from the page; a post with no mention reaches you, and `@name` reaches that worker directly.
+Relay user decisions: a worker posting `@coordinator [needs-you] ...` needs the user. Ask them in chat, then post the answer to the worker. The page also shows a "Waiting on you" bar on every tab (and a count in the tab title) for each `[needs-you]` and `@user` post until the user replies on the board to its author or recipient, or its author posts again. The user can also post on the board from the page; a post with no mention reaches you, and `@name` reaches that worker directly. After your `[done]`, every user post reaches you instead, whoever it names.
 
 ## Board rules (workers get the same rules from `join`)
 
@@ -89,7 +89,7 @@ Relay user decisions: a worker posting `@coordinator [needs-you] ...` needs the 
 ## Monitor and delivery
 
 The UI server runs deterministic code (no model, no tokens) every 5 seconds:
-- **Delivery**: each joined, idle member (you included) with unread posts that concern it gets them as one `paseo send` turn, and its cursor moves past them. Running members are left alone; they get the posts once they go idle. After `[done]`, only you are woken (by user posts).
+- **Delivery**: each joined, idle member (you included) with unread posts that concern it gets them as one `paseo send` turn, and its cursor moves past them. Running members are left alone; they get the posts once they go idle. After your `[done]`, only you are woken: every user post reaches you, whoever it names.
 - `[stall]` to you when nobody is working, the job is not finished and nothing has been posted for 90 seconds. At most 3 alerts per unchanged situation, 10 minutes apart.
 - `[nudge]` to the owner when a stopped member has an unread mention older than a minute (once per mention).
 - Stall and nudge go quiet once you post `[done]`. Any later post or `add` of yours that is not `[done]` reopens the swarm (both say so).

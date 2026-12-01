@@ -910,7 +910,7 @@ function fmtText(text) {
     const src = fileSrc(unesc(p));
     return pre + hold(`<button class="shot" data-lightbox="${esc(src)}" data-cap="${cap || ''}" aria-label="Open screenshot${cap ? `: ${cap}` : ''}"><img loading="lazy" alt="${cap || 'screenshot'}" src="${src}"></button>${cap ? `<span class="muted small cap">${cap}</span>` : ''}`);
   });
-  // Same quoting as spoken() in swarm.mjs: ``` / ~~~ fences and `...` or ``...`` spans wake nobody, so nothing in them is highlighted.
+  // Same quoting as spoken() in pswarm.mjs: ``` / ~~~ fences and `...` or ``...`` spans wake nobody, so nothing in them is highlighted.
   h = h.replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)\n?/g, (m) => {
     const f = m.match(/^(`{3,}|~{3,})([^\n]*)\n([\s\S]*?)(?:\n?(`{3,}|~{3,}))?\n?$/);
     if (!f) return hold(`<code>${m.replace(/^(`{3,}|~{3,})|(`{3,}|~{3,})\n?$/g, '')}</code>`);
@@ -1064,7 +1064,7 @@ function setFilter(patchObj) {
 const ta = $('#posttext');
 const FENCE_RE = /(`{3,}|~{3,})[\s\S]*?(?:\1|$)/g, SPAN_RE = /(`+)(?!`)[\s\S]*?[^`]\1(?!`)/g;
 const MENTION_RE = /(?:^|[^A-Za-z0-9_@#./-])@(#?[A-Za-z][A-Za-z0-9-]*)/g;
-// Mirrors resolveMentions() in swarm.mjs for a user post in main, so the page can say who a post will wake before it is sent.
+// Mirrors resolveMentions() in pswarm.mjs for a user post in main, so the page can say who a post will wake before it is sent.
 function wakesFor(text) {
   const bn = byName(), live = S.data.members.filter(isLive).map((m) => m.name), to = new Set();
   let all = false;
@@ -1770,7 +1770,7 @@ async function picker() {
   const d = await (await api('/api/swarms')).json();
   intro();
   const list = d.swarms.slice().sort((a, b) => (a.done - b.done) || (b.last_time || 0) - (a.last_time || 0));
-  el.innerHTML = `<div class="picker"><div class="ph"><h2>Swarms</h2><span class="muted small">${plural(list.length, 'swarm')} · ${list.filter((s) => !s.done).length} active</span></div>${list.length ? `<div class="scards">${list.map((s) => `<a class="card scard" href="/?swarm=${encodeURIComponent(s.id)}${tokenHash()}"><span style="display:flex;justify-content:space-between;gap:8px;align-items:center"><b>${esc(s.title)}</b>${s.done ? `<span class="spill">${sdot('finished')}finished</span>` : `<span class="spill">${sdot('working')}active</span>`}</span><span class="small muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.cwd || '')}</span><span class="foot"><span class="mono">${esc(s.id)}</span><span>${plural(s.posts, 'post')}${s.last_time ? ` · ${ago(s.last_time)}` : ''}</span></span></a>`).join('')}</div>` : `<div class="card empty"><div class="tile lg" style="margin:0 auto 12px"><span class="bee L hover" style="background-image:url(${beeSprite('coordinator')})"></span></div>No swarms yet. Start one in Claude Code with <code>/swarm &lt;task&gt;</code>.</div>`}</div>`;
+  el.innerHTML = `<div class="picker"><div class="ph"><h2>Swarms</h2><span class="muted small">${plural(list.length, 'swarm')} · ${list.filter((s) => !s.done).length} active</span></div>${list.length ? `<div class="scards">${list.map((s) => `<a class="card scard" href="/?swarm=${encodeURIComponent(s.id)}${tokenHash()}"><span style="display:flex;justify-content:space-between;gap:8px;align-items:center"><b>${esc(s.title)}</b>${s.done ? `<span class="spill">${sdot('finished')}finished</span>` : `<span class="spill">${sdot('working')}active</span>`}</span><span class="small muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.cwd || '')}</span><span class="foot"><span class="mono">${esc(s.id)}</span><span>${plural(s.posts, 'post')}${s.last_time ? ` · ${ago(s.last_time)}` : ''}</span></span></a>`).join('')}</div>` : `<div class="card empty"><div class="tile lg" style="margin:0 auto 12px"><span class="bee L hover" style="background-image:url(${beeSprite('coordinator')})"></span></div>No swarms yet. Start one from a Paseo agent with <code>/pswarm &lt;task&gt;</code>.</div>`}</div>`;
 }
 await pair();
 if (!token) locked();
