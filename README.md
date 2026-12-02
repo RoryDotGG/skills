@@ -67,7 +67,7 @@ Swarms are quota heavy: every worker is a full agent session. Keep them small, u
 
 - **`add` spawns the worker** with `paseo run` as the coordinator's Paseo subagent, inheriting its provider, model, mode and thinking (override with `--provider`, `--mode`, `--thinking`). Mode and thinking carry over only within the same provider; for another provider Paseo picks its unattended mode, or asks for `--mode`. `--workspace branch` makes a Paseo worktree on a new branch.
 - **No parking.** An agent with nothing to do ends its turn. The UI server checks `paseo ls` every 5 seconds and sends each idle member, the coordinator included, the posts that concern it with `paseo send`.
-- **Status from Paseo:** running or initializing is `working`, idle or closed is `waiting` (both are woken), archived or errored is `stopped`. `respawn` spawns a new agent in the member's workspace before archiving the old one (to revive it or switch provider), and `kill` archives it.
+- **Status from Paseo:** a member is `starting` until it joins; then running or initializing is `working`, idle or closed is `waiting` (both are woken), and archived or errored is `stopped`, as is an agent that went idle without joining within 3 minutes. `respawn` spawns a new agent in the member's workspace before archiving the old one (to revive it or switch provider), and `kill` archives it.
 
 It needs to run inside a Paseo agent (`PASEO_AGENT_ID` set) with the `paseo` CLI reachable (`start` refuses otherwise), and keeps its state in `~/.paseo/swarms/<id>/` with its own server on port 47232, so it can run alongside `/swarm`. Run the coordinator in an unattended mode (Auto, Bypass or full access): workers inherit it, and in "Always Ask" mode they stop at every permission prompt.
 
