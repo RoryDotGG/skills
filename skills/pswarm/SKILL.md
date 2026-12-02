@@ -1,12 +1,18 @@
 ---
 name: pswarm
-description: (Preview, quota heavy) Paseo only. The /swarm agent swarm for the Paseo harness. Turn this conversation into the coordinator of a swarm of Paseo agents (Claude, Codex or any Paseo provider) that coordinate through one shared board with a live browser UI; authors work in their own Paseo worktrees and the coordinator merges their branches back with one command. Paseo wakes idle members when a post concerns them, so nobody parks in a blocking wait. Use when the user types /pswarm <task>, or, inside Paseo, when a coding task is too big to do well inline - it splits into 3 or more slices that touch separate files, and changes roughly 15 or more files or several modules in all. At that size, propose a swarm to the user first (slices, roster, cost) and start it only on their yes. For smaller or tightly coupled work, do it yourself or use ordinary Paseo subagents. Outside Paseo (no PASEO_AGENT_ID) use /swarm instead.
+description: (Preview, quota heavy) Paseo only. The /swarm agent swarm for the Paseo harness. Turn this conversation into the coordinator of a swarm of Paseo agents (Claude, Codex or any Paseo provider) that coordinate through one shared board with a live browser UI; authors work in their own Paseo worktrees and the coordinator merges their branches back with one command. Paseo wakes idle members when a post concerns them, so nobody parks in a blocking wait. Use when the user types /pswarm <task>, or, inside Paseo, when a coding task is too big to do well inline - it splits into 3 or more slices that touch separate files, and changes roughly 15 or more files or several modules in all. At that size, propose a swarm to the user first (slices, roster, cost) and start it only on their yes. For smaller or tightly coupled work, do it yourself or use ordinary Paseo subagents. Outside Paseo (no PASEO_AGENT_ID) use /swarm in Claude Code instead.
 argument-hint: <task for the swarm>
 ---
 
 # /pswarm
 
-Run this when the user typed `/pswarm`, said yes to your proposal of a swarm, or a pswarm from this conversation is already active. Otherwise stop and do the task yourself or with ordinary subagents. It needs the Paseo harness: `PASEO_AGENT_ID` must be set and the `paseo` CLI on `PATH` (or `PASEO_CLI` set). `start` checks both by inspecting your own agent through the CLI and refuses, creating nothing, when it cannot; use `/swarm` in plain Claude Code.
+Run this when the user typed `/pswarm`, said yes to your proposal of a swarm, or a pswarm from this conversation is already active. Otherwise stop and do the task yourself or with ordinary subagents.
+
+## Harness check
+
+`/pswarm` spawns and wakes its members through Paseo, so it needs a Paseo agent: `PASEO_AGENT_ID` set and the `paseo` CLI on `PATH` (or `PASEO_CLI` set). `start` checks both by inspecting your own agent through the CLI. If either fails, it exits with code 2 and a short message on stderr, before it creates any swarm files or starts the server. In Claude Code (`CLAUDECODE=1`) the message points to `/swarm`, the version of this skill for Claude Code; anywhere else it says `/pswarm` needs a Paseo agent with the `paseo` CLI.
+
+If `start` refuses, do not work around it (do not set the variables yourself or spawn workers another way). Tell the user what it said and offer the other skill: in Claude Code, `/swarm`, installed with `npx skills add RoryDotGG/skills --skill swarm`.
 
 Task from the user: $ARGUMENTS (empty when you proposed the swarm: the task is the one the user agreed to)
 
