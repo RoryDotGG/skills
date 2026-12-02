@@ -355,7 +355,9 @@ function dropWorktree(swarm, ws, stderr) {
   const ref = `refs/heads/${ws.branch}`;
   const tip = tryGit(swarm.cwd, 'rev-parse', '--verify', '--quiet', ref);
   if (!tip) return '';
-  const used = (tryGit(swarm.cwd, 'worktree', 'list', '--porcelain') ?? '').split('\n').includes(`branch ${ref}`);
+  // An unreadable worktree list counts as checked out: Paseo can report an archive whose teardown kept the directory.
+  const list = tryGit(swarm.cwd, 'worktree', 'list', '--porcelain');
+  const used = list === null || list.split('\n').includes(`branch ${ref}`);
   const own = tryGit(swarm.cwd, 'rev-list', '--count', `${ws.base}..${tip}`);
   if (used || own !== '0' || tryGit(swarm.cwd, 'update-ref', '-d', ref, tip) === null) return `\nLeft behind: branch ${ws.branch}; remove it before retrying.`;
   return '';
@@ -709,7 +711,8 @@ function claimAgent(p, name, patch, old) {
   if (!killed) return;
   agentCache.at = 0;
   const live = paseoAgents();
-  const gone = [patch.agent_id, old].filter((id) => id && live?.has(id) !== false).map(archiveAgent);
+  // The new agent exists (run just returned it), so it is always archived; `ls` may not list it yet.
+  const gone = [patch.agent_id, old !== patch.agent_id && live?.has(old) !== false && old].filter(Boolean).map(archiveAgent);
   fail(`${name} was killed while its Paseo agent was spawning${gone.length ? `; ${gone.join('; ')}` : ''}.`);
 }
 
@@ -762,8 +765,11 @@ async function cmdAdd(p, as, o) {
   let agent;
   try {
     // A finished swarm's server may have exited, and a retry after a failed reopening add no longer reopens,
-    // so every add makes sure the server runs (one ping when it does) before the spawn can fail.
-    await ensureServer();
+    // so every add brings back a server that is not answering before the spawn can fail. A live server of this
+    // root is kept whatever its code version, so two installs sharing a root never replace each other.
+    const srv = readJSON(SERVER_FILE);
+    const info = srv && (await ping(srv.port));
+    if (info?.root !== ROOT || info.pid !== srv.pid) await ensureServer();
     agent = spawnAgent(p, name, readJSON(p.members).members[name], swarm, ws);
   } catch (e) {
     removeMember(p, name);

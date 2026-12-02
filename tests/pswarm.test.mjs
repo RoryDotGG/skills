@@ -34,7 +34,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // has no workspace; `ls` carries workspaceId), creates the workspace before the agent, and rejects a mode the
 // target provider does not have. `run` fails after creating the workspace while a file named fail-run exists,
 // runs the shell command in on-run first if that file exists, and `inspect` returns inspect.json if present.
-// `ls` fails while fail-ls exists; `workspace ls` lists workspaces.json.
+// `ls` fails while fail-ls exists and omits the ids listed in hide-ls; `workspace ls` lists workspaces.json.
+// With a path in worktree-dir, a new workspace checks its branch out there as a real git worktree.
 const FAKE = `#!/usr/bin/env node
 const fs = require('fs'), path = require('path'), cp = require('child_process');
 const dir = process.env.FAKE_PASEO_DIR, a = process.argv.slice(2);
@@ -48,7 +49,8 @@ const call = { args: a, env_agent: process.env.PASEO_AGENT_ID || null };
 if (opt('--prompt-file')) call.prompt = fs.readFileSync(opt('--prompt-file'), 'utf8');
 fs.appendFileSync(path.join(dir, 'calls.jsonl'), JSON.stringify(call) + '\\n');
 if (a[0] === 'ls' && fs.existsSync(path.join(dir, 'fail-ls'))) process.exit(1);
-if (a[0] === 'ls') console.log(JSON.stringify(Object.entries(agents).map(([id, status]) => ({ id, status, workspaceId: wss[id] || 'wks_shared' }))));
+const hidden = fs.existsSync(path.join(dir, 'hide-ls')) ? fs.readFileSync(path.join(dir, 'hide-ls'), 'utf8').split('\\n') : [];
+if (a[0] === 'ls') console.log(JSON.stringify(Object.entries(agents).filter(([id]) => !hidden.includes(id)).map(([id, status]) => ({ id, status, workspaceId: wss[id] || 'wks_shared' }))));
 else if (a[0] === 'inspect') console.log(JSON.stringify(load('inspect.json', { Id: a[1], Provider: 'claude', Model: 'claude-opus-5-5', Mode: 'auto', Thinking: 'high' })));
 else if (a[0] === 'run') {
   const prov = (opt('--provider') || 'claude').split('/')[0];
@@ -60,6 +62,7 @@ else if (a[0] === 'run') {
   if (opt('--new-workspace')) {
     ws = 'wks_' + n;
     cp.execFileSync('git', ['-C', opt('--cwd'), 'branch', opt('--new-branch'), opt('--base')]);
+    if (fs.existsSync(path.join(dir, 'worktree-dir'))) cp.execFileSync('git', ['-C', opt('--cwd'), 'worktree', 'add', '-q', fs.readFileSync(path.join(dir, 'worktree-dir'), 'utf8'), opt('--new-branch')]);
     console.error('Created workspace ' + ws + ' - x');
   }
   if (fs.existsSync(path.join(dir, 'fail-run'))) { console.error('provider unavailable'); process.exit(1); }
@@ -318,6 +321,12 @@ test('a kill while add or respawn is still in paseo run archives the agent that 
   assert.match(T.C(['respawn', '--name', 'w1']).out, /w1 was killed while its Paseo agent was spawning; archived its Paseo agent agent-4/);
   assert.deepEqual(Object.keys(T.agents()), ['coord-1']);
   assert.equal(T.members().w1.agent_id, 'agent-3');
+
+  // `paseo ls` may not list an agent run just created; it is archived all the same.
+  onRun('late2');
+  fs.writeFileSync(path.join(T.fake, 'hide-ls'), 'agent-5');
+  assert.match(T.C(['add', '--name', 'late2', '--brief', 'b']).out, /archived its Paseo agent agent-5/);
+  assert.deepEqual(Object.keys(T.agents()), ['coord-1']);
 });
 
 test('a failed add that reopens a finished swarm still starts the server', { timeout: 30000 }, async () => {
@@ -394,6 +403,17 @@ test('a server that cannot start during a reopening add rolls the add back', { t
   process.kill(s.pid, 0);
 });
 
+test('an add keeps a healthy server of the same root, even one from another install', () => {
+  const T = setup();
+  const alt = path.join(mkdtemp('pswarm-install-'), 'pswarm.mjs');
+  fs.writeFileSync(alt, `${fs.readFileSync(CLI, 'utf8')}\n// another install\n`);
+  const env = { ...process.env, PSWARM_ROOT: T.root, PASEO_CLI: path.join(T.fake, 'paseo'), FAKE_PASEO_DIR: T.fake, PASEO_AGENT_ID: 'coord-1' };
+  execFileSync(process.execPath, [alt, '--swarm', T.id, '--as', 'coordinator', 'add', '--name', 'w', '--brief', 'b'], { env });
+  const s = JSON.parse(fs.readFileSync(path.join(T.root, 'server.json'), 'utf8'));
+  if (s.pid !== T.server.pid) servers.push(s.pid);
+  assert.equal(s.pid, T.server.pid);
+});
+
 test('branch cleanup and respawn need proof of the member\'s own workspace', () => {
   const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' }).trim();
   const repo = mkdtemp('pswarm-repo-');
@@ -409,6 +429,19 @@ test('branch cleanup and respawn need proof of the member\'s own workspace', () 
   assert.equal(g(repo, 'branch', '--list', branch('x')), branch('x'));
   fs.rmSync(path.join(T.fake, 'on-run'));
 
+  // A worktree list that cannot be read counts as checked out: the archive may have kept the worktree.
+  const wtY = path.join(mkdtemp('pswarm-wt-'), 'y');
+  fs.writeFileSync(path.join(T.fake, 'worktree-dir'), wtY);
+  fs.writeFileSync(path.join(T.fake, 'fail-run'), '');
+  const gitBin = mkdtemp('pswarm-git-');
+  const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(gitBin, 'git'), `#!/bin/sh\ncase "$*" in *"worktree list"*) exit 1 ;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${gitBin}:${process.env.PATH}`, PSWARM_ROOT: T.root, PASEO_CLI: path.join(T.fake, 'paseo'), FAKE_PASEO_DIR: T.fake, PASEO_AGENT_ID: 'coord-1' };
+  assert.throws(() => execFileSync(process.execPath, [CLI, '--swarm', T.id, '--as', 'coordinator', 'add', '--name', 'y', '--workspace', 'branch', '--brief', 'b'], { env, stdio: 'pipe' }), /Left behind: branch/);
+  assert.equal(g(repo, 'branch', '--list', branch('y')).replace(/^[+*]\s*/, ''), branch('y'), 'the checked-out branch is kept');
+  fs.rmSync(path.join(T.fake, 'fail-run'));
+  fs.rmSync(path.join(T.fake, 'worktree-dir'));
+
   // The workspace id lookup fails at add; respawn finds the workspace at the worktree the join recorded.
   fs.writeFileSync(path.join(T.fake, 'fail-ls'), '');
   assert.equal(T.C(['add', '--name', 'w', '--workspace', 'branch', '--brief', 'b']).code, 0);
@@ -419,7 +452,7 @@ test('branch cleanup and respawn need proof of the member\'s own workspace', () 
   T.as('w', 'agent-3')(['join'], { dir: wt });
   const refused = T.C(['respawn', '--name', 'w']);
   assert.match(refused.out, /cannot find w's own workspace/);
-  assert.equal(T.calls('run').length, 2, 'no agent spawned into the shared copy');
+  assert.equal(T.calls('run').length, 3, 'no agent spawned into the shared copy');
   fs.writeFileSync(path.join(T.fake, 'workspaces.json'), JSON.stringify([{ workspaceId: 'wks_w', cwd: fs.realpathSync(wt) }]));
   assert.equal(T.C(['respawn', '--name', 'w']).code, 0);
   const args = T.calls('run').at(-1).args;
