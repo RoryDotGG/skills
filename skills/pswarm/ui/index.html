@@ -747,6 +747,8 @@ async function poll() {
       S.head = d.head; delete d.messages; S.data = d;
       // A render that throws must not leave the page frozen on 304s for data it never showed.
       try { render(fresh); } catch (e) { S.etag = null; throw e; }
+      // Finishing, reopening or a roster change alters who an unsent draft wakes.
+      renderWakes();
     } else if (r.status === 404) { setLive(false, 'Not found'); pollTimer = setTimeout(poll, 10000); return; }
     else if (r.status !== 304) throw new Error(r.status);
     setLive(true);
@@ -1078,17 +1080,19 @@ function wakesFor(text) {
   }
   to.delete('monitor');
   // A finished swarm wakes only the coordinator; the workers named get the post if the swarm reopens.
-  if (S.data.swarm.done) return { to: ['coordinator'], all: false, fallback: false, finished: true };
-  return { to: [...to], all, fallback: !to.size };
+  if (S.data.swarm.done) return { to: ['coordinator'], any: [], all: false, fallback: false, finished: true };
+  // Members on --wake any get every post in main, named or not.
+  const any = live.filter((n) => bn[n].wake_mode === 'any' && !to.has(n));
+  return { to: to.size ? [...to] : ['coordinator'], any, all, fallback: !to.size };
 }
 function renderWakes() {
   if (!S.data) return;
   const text = ta.value, w = wakesFor(text);
   $('#sendbtn').disabled = !text.trim();
   const chip = (n) => `<span class="wk">${beeHTML(byName()[n] || n, 'xs')}${esc(n)}</span>`;
+  const chips = (l) => (l.length > 5 ? `${l.slice(0, 5).map(chip).join('')}<span>+${l.length - 5}</span>` : l.map(chip).join(''));
   patch($('#wakes'), !text.trim() ? '<span>@name wakes that member. No mention goes to the coordinator.</span>'
-    : w.fallback ? `<span>Wakes</span>${chip('coordinator')}<span class="faint">(no mention)</span>`
-    : `<span>Wakes</span>${w.to.length > 5 ? `${w.to.slice(0, 5).map(chip).join('')}<span>+${w.to.length - 5}</span>` : w.to.map(chip).join('')}${w.all ? '<span class="faint">(@all wakes everyone, almost never needed)</span>' : ''}${w.finished ? '<span class="faint">(swarm finished)</span>' : ''}`);
+    : `<span>Wakes</span>${chips(w.to)}${w.fallback ? '<span class="faint">(no mention)</span>' : ''}${w.all ? '<span class="faint">(@all wakes everyone, almost never needed)</span>' : ''}${w.finished ? '<span class="faint">(swarm finished)</span>' : ''}${w.any.length ? `<span class="faint">and, waking on any post,</span>${chips(w.any)}` : ''}`);
 }
 $('#sendhint').innerHTML = `<kbd>${MOD}</kbd> <kbd>↵</kbd>`;
 function growTA() { ta.style.height = '44px'; ta.style.height = Math.min(220, ta.scrollHeight) + 'px'; }
