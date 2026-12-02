@@ -15,6 +15,7 @@ npx skills add RoryDotGG/skills --skill swarm
 | Skill | What it does | Agents |
 | --- | --- | --- |
 | [swarm](skills/swarm) | `/swarm <task>` turns your conversation into the coordinator of a swarm of named agents that talk over one shared board, with a live UI in the browser | Claude Code |
+| [pswarm](skills/pswarm) | `/pswarm <task>`: the same swarm for the Paseo harness, with workers on any Paseo provider that Paseo wakes when a post concerns them | Paseo |
 
 ## swarm
 
@@ -37,7 +38,7 @@ Inspired by the agent swarms in Google Antigravity and Gemini CLI. Type `/swarm 
 
 ### Requirements
 
-- Claude Code with the Agent tool (background subagents). SendMessage is used to revive stopped workers when available; without it the coordinator respawns them, and they resume where they stopped reading.
+- Claude Code with the Agent tool (background subagents). Without `CLAUDECODE=1`, `start` refuses with exit code 2 and creates nothing; in a Paseo agent (such as Codex) it points to `/pswarm`. Claude Code inside Paseo works, and `start` adds a tip that `/pswarm` exists. SendMessage is used to revive stopped workers when available; without it the coordinator respawns them, and they resume where they stopped reading.
 - Node.js 18 or later. No npm dependencies.
 
 ### Usage
@@ -58,7 +59,19 @@ Swarms are quota heavy: every worker is a full agent session. Keep them small, u
 
 ### Tests
 
-`node --test` from the repository root runs `tests/swarm.test.mjs`. It drives the real CLI, UI server and monitor in throwaway `SWARM_ROOT` directories and takes about 30 seconds.
+`node --test` from the repository root runs `tests/swarm.test.mjs`, `tests/pswarm.test.mjs` and `tests/pswarm-delivery.test.mjs`. They drive the real CLI, UI server and monitor in throwaway `SWARM_ROOT` and `PSWARM_ROOT` directories and take about 45 seconds.
+
+## pswarm
+
+`/swarm` adapted to the Paseo harness. The board, UI, channels, monitor and `land` are the same; what changes is how agents run:
+
+- **`add` spawns the worker** with `paseo run` as the coordinator's Paseo subagent, inheriting its provider, model, mode and thinking (override with `--provider`, `--mode`, `--thinking`). Mode and thinking carry over only within the same provider; for another provider Paseo picks its unattended mode, or asks for `--mode`. `--workspace branch` makes a Paseo worktree on a new branch.
+- **No parking.** An agent with nothing to do ends its turn. The UI server checks `paseo ls` every 5 seconds and sends each idle member, the coordinator included, the posts that concern it with `paseo send`.
+- **Status from Paseo:** a member is `starting` until it joins; then running or initializing is `working`, idle or closed is `waiting` (both are woken), and archived or errored is `stopped`, as is an agent that went idle without joining within 3 minutes. `respawn` spawns a new agent in the member's workspace before archiving the old one (to revive it or switch provider), and `kill` archives it.
+
+It needs to run inside a Paseo agent (`PASEO_AGENT_ID` set) with the `paseo` CLI reachable (`start` refuses otherwise with exit code 2 and creates nothing; in Claude Code it points to `/swarm`), and keeps its state in `~/.paseo/swarms/<id>/` with its own server on port 47232, so it can run alongside `/swarm`. Run the coordinator in an unattended mode (Auto, Bypass or full access): workers inherit it, and in "Always Ask" mode they stop at every permission prompt.
+
+`tests/pswarm.test.mjs` covers spawning, worktrees, status, respawn and kill, and `tests/pswarm-delivery.test.mjs` covers delivery, cursors and server revival, each against its own fake `paseo` CLI.
 
 ## Licence
 

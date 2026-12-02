@@ -1,12 +1,22 @@
 ---
 name: swarm
-description: (Preview, quota heavy) Claude Code only. Turn this conversation into the coordinator of an agent swarm. Named background workers coordinate through one shared board with a live browser UI, authors work in their own git worktrees, and the coordinator merges their branches back with one command. Use when the user types /swarm <task>, or when a coding task is too big to do well inline - it splits into 3 or more slices that touch separate files, and changes roughly 15 or more files or several modules in all. Your instinct is to do such work yourself in one context; at that size, propose a swarm to the user first (slices, roster, cost) and start it only on their yes. For smaller or tightly coupled work, do it yourself or use ordinary subagents.
+description: (Preview, quota heavy) Claude Code only. Turn this conversation into the coordinator of an agent swarm. Named background workers coordinate through one shared board with a live browser UI, authors work in their own git worktrees, and the coordinator merges their branches back with one command. Use when the user types /swarm <task>, or when a coding task is too big to do well inline - it splits into 3 or more slices that touch separate files, and changes roughly 15 or more files or several modules in all. Your instinct is to do such work yourself in one context; at that size, propose a swarm to the user first (slices, roster, cost) and start it only on their yes. For smaller or tightly coupled work, do it yourself or use ordinary subagents. Outside Claude Code (for example a Codex agent in Paseo) use /pswarm instead.
 argument-hint: <task for the swarm>
 ---
 
 # /swarm
 
 Run this when the user typed `/swarm`, said yes to your proposal of a swarm, or a swarm from this conversation is already active. Otherwise stop and do the task yourself or with ordinary subagents.
+
+## Harness check
+
+`/swarm` spawns its workers with Claude Code's Agent tool, so `start` refuses unless `CLAUDECODE=1` is set (Claude Code sets it in its shell, also when it runs inside Paseo). The refusal comes before any swarm file is written or the server starts: two lines on stderr, exit code 2.
+- In a Paseo agent (`PASEO_AGENT_ID` set), such as Codex in Paseo: "/swarm needs Claude Code's Agent tool, and CLAUDECODE=1 is not set here, so nothing was started." then "This is a Paseo agent (PASEO_AGENT_ID is set), so use /pswarm instead: npx skills add RoryDotGG/skills --skill pswarm".
+- Anywhere else: "/swarm needs Claude Code, and CLAUDECODE=1 is not set here, so nothing was started." then "Start it from a Claude Code session."
+
+In Claude Code running inside Paseo (both variables set), `start` works as usual and its last line is a tip that `/pswarm` runs swarms on any Paseo provider and wakes members without parking.
+
+If `start` refuses, do not work around it (do not set `CLAUDECODE` yourself or spawn workers another way). Tell the user what it said and offer the other skill: in a Paseo agent, `/pswarm`, installed with `npx skills add RoryDotGG/skills --skill pswarm`.
 
 Task from the user: $ARGUMENTS (empty when you proposed the swarm: the task is the one the user agreed to)
 

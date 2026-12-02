@@ -27,9 +27,12 @@ function newRoot() {
   roots.push(r);
   return r;
 }
+// /swarm runs only in Claude Code, so the tests set its marker themselves rather than inherit it (CI has none),
+// and clear Paseo's so the start output is the same everywhere.
+const HARNESS = { CLAUDECODE: '1', PASEO_AGENT_ID: '' };
 function run(root, args, { input, cwd, env } = {}) {
   try {
-    const out = execFileSync(process.execPath, [CLI, ...args], { cwd, env: { ...process.env, ...env, SWARM_ROOT: root }, input: input ?? '', encoding: 'utf8' });
+    const out = execFileSync(process.execPath, [CLI, ...args], { cwd, env: { ...process.env, ...HARNESS, ...env, SWARM_ROOT: root }, input: input ?? '', encoding: 'utf8' });
     return { code: 0, out };
   } catch (e) {
     return { code: e.status, out: `${e.stdout}${e.stderr}` };
@@ -37,7 +40,7 @@ function run(root, args, { input, cwd, env } = {}) {
 }
 function runAsync(root, args) {
   return new Promise((resolve) => {
-    execFile(process.execPath, [CLI, ...args], { env: { ...process.env, SWARM_ROOT: root } }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr }));
+    execFile(process.execPath, [CLI, ...args], { env: { ...process.env, ...HARNESS, SWARM_ROOT: root } }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr }));
   });
 }
 function start(root, extra = [], env = {}) {
@@ -292,7 +295,7 @@ test('--help never starts anything, and bin wrappers work from any directory wit
   assert.match(run(r, ['serve', '--help']).out, /usage:/);
   assert.equal(fs.existsSync(path.join(r, 'server.json')), false);
   const rel = `odd 'q' $x`;
-  const out = execFileSync(process.execPath, [CLI, 'start', '--title', 't'], { cwd: r, env: { ...process.env, SWARM_ROOT: rel }, encoding: 'utf8' });
+  const out = execFileSync(process.execPath, [CLI, 'start', '--title', 't'], { cwd: r, env: { ...process.env, ...HARNESS, SWARM_ROOT: rel }, encoding: 'utf8' });
   servers.push(JSON.parse(fs.readFileSync(path.join(r, rel, 'server.json'), 'utf8')).pid);
   const id = out.match(/Swarm (\S+) started/)[1];
   const env = { ...process.env };
@@ -582,4 +585,25 @@ test('run keeps a member working for as long as its command runs, and passes its
   assert.equal(JSON.parse(fs.readFileSync(sf, 'utf8')).run_pid, null);
   age();
   assert.equal(st(), 'quiet');
+});
+
+test('start refuses outside Claude Code, pointing a Paseo agent to /pswarm, and tips Claude Code inside Paseo', () => {
+  const root = path.join(newRoot(), 'root');
+  const refused = (env) => {
+    const r = run(root, ['start', '--title', 't'], { env });
+    assert.equal(r.code, 2, r.out);
+    assert.doesNotMatch(r.out, /\n\s+at /, 'no stack trace');
+    assert.equal(fs.existsSync(root), false, 'nothing written under the root');
+    return r.out;
+  };
+  const plain = refused({ CLAUDECODE: '' });
+  assert.match(plain, /^\/swarm needs Claude Code, and CLAUDECODE=1 is not set here/);
+  assert.doesNotMatch(plain, /pswarm/);
+  assert.match(refused({ CLAUDECODE: '', PASEO_AGENT_ID: 'a1' }), /This is a Paseo agent \(PASEO_AGENT_ID is set\), so use \/pswarm instead: npx skills add RoryDotGG\/skills --skill pswarm/);
+
+  const T = start(root, [], { PASEO_AGENT_ID: 'a1' });
+  assert.ok(T.id);
+  const tip = run(root, ['start', '--title', 't2'], { env: { PASEO_AGENT_ID: 'a1' } });
+  assert.match(tip.out, /^Tip: this Claude Code runs inside Paseo, where \/pswarm runs swarms on any Paseo provider/m);
+  assert.doesNotMatch(run(root, ['start', '--title', 't3']).out, /Tip:/);
 });
