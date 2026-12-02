@@ -34,7 +34,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // A fake paseo daemon: agents.json holds {id: status} with Paseo's statuses (initializing, running, idle,
 // error, closed); ids are unique and never reused. Every call is appended to calls.jsonl. Switches:
 // slow-ls / slow-send (files holding milliseconds) make that call sleep, after writing its pid to
-// ls-started / send-started; fail-send makes send exit 1. A send to a closed or idle agent loads it and starts a turn.
+// ls-started / send-started; slow-ack delays the CLI's return after the daemon accepted a send (ack-started);
+// fail-send makes send exit 1. A send to a closed or idle agent loads it and starts a turn.
 const FAKE = `#!/usr/bin/env node
 const fs = require('fs'), path = require('path');
 const dir = process.env.FAKE_PASEO_DIR, a = process.argv.slice(2);
@@ -64,7 +65,7 @@ else if (a[0] === 'run') {
   nap('send');
   if (fs.existsSync(f('fail-send'))) { console.error('daemon unavailable'); process.exit(1); }
   if (!(a[1] in agents)) { console.error('Agent not found: ' + a[1]); process.exit(1); }
-  agents[a[1]] = 'running'; save(); console.log('{}');
+  agents[a[1]] = 'running'; save(); nap('ack'); console.log('{}');
 } else if (a[0] === 'archive') { delete agents[a[1]]; save(); }
 `;
 
@@ -262,4 +263,63 @@ test('#17: a --wake any member is not woken by briefs for others, but is by othe
   assert.equal(T.sends(w1).length, 0, 'w2\'s brief woke nobody else');
   T.C(['post', 'progress note for everyone']);
   assert.ok(await until(() => T.sends(w1).some((c) => /progress note/.test(c.prompt))));
+});
+
+test('review: a send accepted by an agent replaced mid-send leaves the posts for the new agent', { timeout: 30000 }, async () => {
+  const T = setup();
+  const old = T.worker('w1');
+  T.flag('slow-ack', 1800);
+  T.C(['post', '@w1 work']);
+  assert.ok(await until(() => T.has('ack-started')), 'the old agent accepted the send');
+  T.unflag('slow-ack');
+  assert.equal(T.C(['respawn', '--name', 'w1']).code, 0);
+  const fresh = T.members().w1.agent_id;
+  T.as('w1')(['join']);
+  T.setAgent(fresh, 'idle');
+  assert.ok(await until(() => T.sends(fresh).some((c) => /@w1 work/.test(c.prompt))), 'the replacement got the post');
+  assert.equal(T.sends(old).length, 1);
+});
+
+test('review: a [done] posted during a slow send stops the remaining wakes', { timeout: 30000 }, async () => {
+  const T = setup();
+  const w1 = T.worker('w1');
+  const w2 = T.worker('w2');
+  T.flag('slow-send', 1800);
+  T.C(['post', '@w1 @w2 work']);
+  assert.ok(await until(() => T.has('send-started')));
+  T.unflag('slow-send');
+  assert.equal(T.C(['post', '[done] finished']).code, 0);
+  await sleep(2300);
+  assert.equal(T.sends(w1).length + T.sends(w2).length, 1, 'only the send already in flight went out');
+});
+
+test('review: a cursor that cannot be written is not resent when unrelated posts arrive', { timeout: 30000, skip: process.platform !== 'darwin' && 'needs chflags' }, async () => {
+  const T = setup();
+  const w1 = T.worker('w1');
+  const w2 = T.worker('w2');
+  const st = path.join(T.dir, 'state', 'w1.json');
+  execFileSync('chflags', ['uchg', st]);
+  try {
+    T.C(['post', '@w1 task']);
+    assert.ok(await until(() => T.sends(w1).length === 1 && fs.readFileSync(path.join(T.root, 'server.log'), 'utf8').includes('EPERM')));
+    T.setAgent(w1, 'idle');
+    T.C(['post', '@w2 unrelated task']);
+    assert.ok(await until(() => T.sends(w2).length === 1));
+    await sleep(900);
+    assert.equal(T.sends(w1).length, 1, 'w1 was not sent its task again');
+  } finally {
+    execFileSync('chflags', ['nouchg', st]);
+  }
+  assert.ok(await until(() => T.state('w1').last_read_seq === 3), 'the cursor write was retried once possible');
+});
+
+test('review: member commands keep a healthy server of the same root, even from another install', { timeout: 30000 }, () => {
+  const T = setup();
+  const first = T.server().pid;
+  const other = path.join(mkdtemp('pswarm-install-'), 'pswarm.mjs');
+  fs.writeFileSync(other, `${fs.readFileSync(CLI, 'utf8')}\n// a second install\n`);
+  execFileSync(process.execPath, [other, '--swarm', T.id, '--as', 'coordinator', 'act', 'reading'], { env: { ...process.env, PSWARM_ROOT: T.root, PASEO_CLI: path.join(T.fake, 'paseo'), FAKE_PASEO_DIR: T.fake, PASEO_AGENT_ID: 'coord-1' } });
+  assert.equal(T.server().pid, first);
+  T.C(['read']);
+  assert.equal(T.server().pid, first);
 });

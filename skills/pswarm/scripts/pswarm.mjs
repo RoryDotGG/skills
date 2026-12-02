@@ -785,9 +785,13 @@ Your brief was #${m.brief_seq}. Your cursor is #${prev.last_read_seq ?? 0}; run 
 }
 
 // Member commands bring back a server that died or exited (on a finished swarm, say), since nothing else
-// would and wakes and stall alerts stop with it. A live one answers the ping in milliseconds.
+// would and wakes and stall alerts stop with it. Any live server of this root is kept, whatever its code
+// version: two installs sharing a root must not keep replacing each other (start and open do upgrades).
 async function reviveServer() {
   try {
+    const s = readJSON(SERVER_FILE);
+    const info = s && (await ping(s.port));
+    if (info?.root === ROOT && info.pid === s.pid) return;
     await ensureServer();
   } catch (e) {
     console.error(`warning: ${e.message}; posts wake nobody until \`open --swarm <id>\` starts the server`);
@@ -874,31 +878,34 @@ function advanceCursor(p, n, seq, patch = {}) {
   }, 'state lock');
 }
 
-// `${swarm}/${member}` -> last seq this server sent, so a cursor write that keeps failing after an accepted
-// send resends nothing; a restarted server may wake once more (a duplicate beats a lost wake).
+// `${swarm}/${member}/${agent}` -> last seq this server sent to that agent. It is the lower bound of the next
+// prompt, so a cursor write that keeps failing after an accepted send resends nothing; a restarted server
+// may wake once more (a duplicate beats a lost wake).
 const sentUpTo = new Map();
 // ponytail: one `paseo send` per idle member per tick, retried every tick on failure; add backoff if a daemon outage floods the log.
-async function deliver(p, snap) {
-  const done = !!snap.swarm.done;
-  for (const m of snap.members) {
-    const rm = own(snap.roster.members, m.name);
+async function deliver(p) {
+  const board = readBoard(p);
+  for (const name of Object.keys(readJSON(p.members)?.members || {})) {
+    // Re-read for each member: an earlier send may have been slow, and the swarm finished or the roster changed meanwhile.
+    const roster = readJSON(p.members);
+    const rm = own(roster.members, name);
     // After [done] only the coordinator is woken (by user posts); workers are finished.
-    if (m.killed || m.role === 'monitor' || !rm?.agent_id || (done && m.role !== 'coordinator')) continue;
+    if (!rm || rm.killed || rm.role === 'monitor' || !rm.agent_id || (readJSON(p.swarm)?.done && rm.role !== 'coordinator')) continue;
     // Not mid-turn: a running agent reads the board itself, and a queued send would start a stale extra turn.
     if (!wakeable(paseoAgents()?.get(rm.agent_id))) continue;
     // Not before it has joined: join prints the brief and every later mention itself.
-    const st = getState(p, m.name);
+    const st = getState(p, name);
     if (!st) continue;
-    const box = inbox(p, m.name, rm, snap.roster, snap.board, st.last_read_seq ?? 0);
-    if (!box) continue;
-    const key = `${p.id}/${m.name}`;
-    if ((sentUpTo.get(key) ?? 0) < box.next) {
-      const f = path.join(p.dir, `.deliver-${m.name}.txt`);
+    const cursor = st.last_read_seq ?? 0;
+    const key = `${p.id}/${name}/${rm.agent_id}`;
+    const box = inbox(p, name, rm, roster, board, Math.max(cursor, sentUpTo.get(key) ?? 0));
+    if (box) {
+      const f = path.join(p.dir, `.deliver-${name}.txt`);
       try {
         fs.writeFileSync(f, box.text, { mode: 0o600 });
         await paseoAsync('send', rm.agent_id, '--behavior', 'queue', '--no-wait', '--prompt-file', f);
       } catch (e) {
-        console.error(new Date().toISOString(), `delivery to ${m.name} (${rm.agent_id}) in ${p.id} failed:`, paseoErr(e));
+        console.error(new Date().toISOString(), `delivery to ${name} (${rm.agent_id}) in ${p.id} failed:`, paseoErr(e));
         continue;
       } finally {
         fs.rmSync(f, { force: true });
@@ -906,8 +913,15 @@ async function deliver(p, snap) {
       sentUpTo.set(key, box.next);
       agentCache.map?.set(rm.agent_id, 'running'); // until the next `paseo ls` says otherwise
     }
-    // Only after Paseo accepted the send, so a server dying mid-send leaves the posts to be sent again.
-    advanceCursor(p, m.name, box.next, { activity: `reading #${box.last}` });
+    // The cursor moves only after Paseo accepted the send, so a server dying mid-send leaves the posts to be
+    // sent again. A member respawned while the send was in flight keeps them: they reached the old agent.
+    const upTo = sentUpTo.get(key) ?? 0;
+    if (upTo <= cursor || own(readJSON(p.members).members, name)?.agent_id !== rm.agent_id) continue;
+    try {
+      advanceCursor(p, name, upTo, box ? { activity: `reading #${box.last}` } : {});
+    } catch (e) {
+      console.error(new Date().toISOString(), `cursor update for ${name} in ${p.id} failed (retried next tick):`, e.message);
+    }
   }
 }
 
@@ -1169,9 +1183,11 @@ async function monitorSwarm(s) {
   const old = now() - s.last_time > 12 * 3600000;
   // Delivery runs even for a finished swarm: a user post to the coordinator must still reach it.
   if (!old) setState(p, 'monitor', { activity: s.done ? 'dormant: swarm finished' : 'delivering posts, watching for stalls' });
-  await deliver(p, snapshot(p));
-  if (s.done || old) return;
+  await deliver(p);
+  if (old) return;
+  // Fresh, since delivery may have taken a while: a [done] posted meanwhile silences stall and nudge.
   const snap = snapshot(p);
+  if (snap.swarm.done) return;
   const live = snap.members.filter((m) => m.status !== 'killed' && m.role !== 'monitor');
   const workers = live.filter((m) => m.role !== 'coordinator');
   const real = snap.board.filter((x) => x.agent !== 'monitor');
