@@ -34,6 +34,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // has no workspace; `ls` carries workspaceId), creates the workspace before the agent, and rejects a mode the
 // target provider does not have. `run` fails after creating the workspace while a file named fail-run exists,
 // runs the shell command in on-run first if that file exists, and `inspect` returns inspect.json if present.
+// `ls` fails while fail-ls exists; `workspace ls` lists workspaces.json.
 const FAKE = `#!/usr/bin/env node
 const fs = require('fs'), path = require('path'), cp = require('child_process');
 const dir = process.env.FAKE_PASEO_DIR, a = process.argv.slice(2);
@@ -46,6 +47,7 @@ const MODES = { claude: ['plan', 'default', 'acceptEdits', 'auto', 'bypassPermis
 const call = { args: a, env_agent: process.env.PASEO_AGENT_ID || null };
 if (opt('--prompt-file')) call.prompt = fs.readFileSync(opt('--prompt-file'), 'utf8');
 fs.appendFileSync(path.join(dir, 'calls.jsonl'), JSON.stringify(call) + '\\n');
+if (a[0] === 'ls' && fs.existsSync(path.join(dir, 'fail-ls'))) process.exit(1);
 if (a[0] === 'ls') console.log(JSON.stringify(Object.entries(agents).map(([id, status]) => ({ id, status, workspaceId: wss[id] || 'wks_shared' }))));
 else if (a[0] === 'inspect') console.log(JSON.stringify(load('inspect.json', { Id: a[1], Provider: 'claude', Model: 'claude-opus-5-5', Mode: 'auto', Thinking: 'high' })));
 else if (a[0] === 'run') {
@@ -68,6 +70,7 @@ else if (a[0] === 'run') {
 } else if (a[0] === 'send') { agents[a[1]] = 'running'; save(); console.log('{}'); }
 else if (a[0] === 'archive') { delete agents[a[1]]; save(); }
 else if (a[0] === 'workspace' && a[1] === 'archive') console.log('{}');
+else if (a[0] === 'workspace' && a[1] === 'ls') console.log(JSON.stringify(load('workspaces.json', [])));
 `;
 
 function setup({ cwd } = {}) {
@@ -344,4 +347,82 @@ test('member wrappers carry PSWARM_ROOT, and a --wake any join lists every post 
   assert.match(since, /general note for everyone/);
   assert.match(since, /direct/);
   assert.doesNotMatch(since, /b2/, 'another member\'s brief is not for it');
+});
+
+test('overlapping respawns run one at a time, and a kill after the new agent joined archives old and new', () => {
+  const T = setup();
+  assert.equal(T.C(['add', '--name', 'w', '--brief', 'b']).code, 0);
+  T.as('w', 'agent-2')(['join']);
+  const cli = `'${process.execPath}' '${CLI}' --swarm ${T.id}`;
+  fs.writeFileSync(path.join(T.fake, 'on-run'), `mv "$FAKE_PASEO_DIR/on-run" "$FAKE_PASEO_DIR/used"; ${cli} --as coordinator respawn --name w > "$FAKE_PASEO_DIR/second.txt" 2>&1 || true`);
+  assert.equal(T.C(['respawn', '--name', 'w']).code, 0);
+  assert.match(fs.readFileSync(path.join(T.fake, 'second.txt'), 'utf8'), /w is already being spawned/);
+  assert.deepEqual(Object.keys(T.agents()), ['coord-1', 'agent-3']);
+  assert.equal(T.members().w.agent_id, 'agent-3');
+  assert.equal(T.members().w.spawning, undefined);
+
+  // The new agent joins (taking the name over) and the member is killed, all before run returns.
+  fs.writeFileSync(path.join(T.fake, 'on-run'), `PASEO_AGENT_ID=agent-4 ${cli} --as w join && ${cli} --as coordinator kill --name w`);
+  assert.match(T.C(['respawn', '--name', 'w']).out, /w was killed while its Paseo agent was spawning/);
+  assert.deepEqual(Object.keys(T.agents()), ['coord-1']);
+});
+
+test('a kill during an add that then fails keeps the killed record', () => {
+  const T = setup();
+  fs.writeFileSync(path.join(T.fake, 'on-run'), `'${process.execPath}' '${CLI}' --swarm ${T.id} --as coordinator kill --name w`);
+  fs.writeFileSync(path.join(T.fake, 'fail-run'), '');
+  assert.notEqual(T.C(['add', '--name', 'w', '--brief', 'b']).code, 0);
+  assert.equal(T.members().w?.killed, true);
+  assert.match(T.C(['add', '--name', 'w', '--brief', 'b']).out, /killed names cannot be reused/);
+});
+
+test('a server that cannot start during a reopening add rolls the add back', { timeout: 30000 }, async () => {
+  const T = setup();
+  T.C(['post', '[done] finished']);
+  process.kill(T.server.pid);
+  assert.ok(await until(() => { try { process.kill(T.server.pid, 0); return false; } catch { return true; } }));
+  fs.renameSync(path.join(T.root, 'server.log'), path.join(T.root, 'old.log'));
+  fs.mkdirSync(path.join(T.root, 'server.log'));
+  assert.notEqual(T.C(['add', '--name', 'w', '--brief', 'b']).code, 0);
+  assert.equal(T.members().w, undefined);
+  assert.equal(T.calls('run').length, 0);
+  fs.rmdirSync(path.join(T.root, 'server.log'));
+  assert.equal(T.C(['add', '--name', 'w', '--brief', 'b']).code, 0, 'the retry is not refused');
+  const s = JSON.parse(fs.readFileSync(path.join(T.root, 'server.json'), 'utf8'));
+  servers.push(s.pid);
+  assert.notEqual(s.pid, T.server.pid, 'the retry, which no longer reopens, still starts the server');
+  process.kill(s.pid, 0);
+});
+
+test('branch cleanup and respawn need proof of the member\'s own workspace', () => {
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' }).trim();
+  const repo = mkdtemp('pswarm-repo-');
+  g(repo, 'init', '-q', '-b', 'feature');
+  g(repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base');
+  const T = setup({ cwd: repo });
+  const branch = (n) => `pswarm-${T.id.slice(-4)}-${n}`;
+
+  // Another actor creates the branch after the preflight: run fails without creating a workspace, and the branch stays.
+  fs.writeFileSync(path.join(T.fake, 'on-run'), `git -C '${repo}' branch '${branch('x')}'`);
+  assert.notEqual(T.C(['add', '--name', 'x', '--workspace', 'branch', '--brief', 'b']).code, 0);
+  assert.equal(T.calls('workspace').length, 0);
+  assert.equal(g(repo, 'branch', '--list', branch('x')), branch('x'));
+  fs.rmSync(path.join(T.fake, 'on-run'));
+
+  // The workspace id lookup fails at add; respawn finds the workspace at the worktree the join recorded.
+  fs.writeFileSync(path.join(T.fake, 'fail-ls'), '');
+  assert.equal(T.C(['add', '--name', 'w', '--workspace', 'branch', '--brief', 'b']).code, 0);
+  fs.rmSync(path.join(T.fake, 'fail-ls'));
+  assert.equal(T.members().w.workspace_id, null);
+  const wt = path.join(mkdtemp('pswarm-wt-'), 'w');
+  g(repo, 'worktree', 'add', '-q', wt, branch('w'));
+  T.as('w', 'agent-3')(['join'], { dir: wt });
+  const refused = T.C(['respawn', '--name', 'w']);
+  assert.match(refused.out, /cannot find w's own workspace/);
+  assert.equal(T.calls('run').length, 2, 'no agent spawned into the shared copy');
+  fs.writeFileSync(path.join(T.fake, 'workspaces.json'), JSON.stringify([{ workspaceId: 'wks_w', cwd: fs.realpathSync(wt) }]));
+  assert.equal(T.C(['respawn', '--name', 'w']).code, 0);
+  const args = T.calls('run').at(-1).args;
+  assert.equal(args[args.indexOf('--workspace') + 1], 'wks_w');
+  assert.ok(!args.includes('--cwd'));
 });

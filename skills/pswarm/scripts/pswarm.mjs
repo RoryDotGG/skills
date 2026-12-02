@@ -341,22 +341,41 @@ function spawnAgent(p, name, m, swarm, ws) {
 }
 
 // After a failed branch spawn, removes what that spawn created (`paseo run` creates the workspace before the
-// agent and never rolls it back), so the same add can be retried. A branch with commits of its own is kept.
+// agent and never rolls it back), so the same add can be retried. Only a workspace the run reported creating
+// is touched, and its branch is deleted only while no worktree has it checked out and it has no commits of
+// its own; the deletion is conditional on the tip that was checked.
 function dropWorktree(swarm, ws, stderr) {
-  const left = [];
   const wsId = stderr.match(/Created workspace (wks_\w+)/)?.[1];
-  if (wsId) {
+  if (!wsId) return '';
+  try {
+    paseo('workspace', 'archive', wsId);
+  } catch (e) {
+    return `\nLeft behind: workspace ${wsId} (${paseoErr(e)}) and branch ${ws.branch}; remove them before retrying.`;
+  }
+  const ref = `refs/heads/${ws.branch}`;
+  const tip = tryGit(swarm.cwd, 'rev-parse', '--verify', '--quiet', ref);
+  if (!tip) return '';
+  const used = (tryGit(swarm.cwd, 'worktree', 'list', '--porcelain') ?? '').split('\n').includes(`branch ${ref}`);
+  const own = tryGit(swarm.cwd, 'rev-list', '--count', `${ws.base}..${tip}`);
+  if (used || own !== '0' || tryGit(swarm.cwd, 'update-ref', '-d', ref, tip) === null) return `\nLeft behind: branch ${ws.branch}; remove it before retrying.`;
+  return '';
+}
+
+// A branch member whose workspace id was not recorded at add: its join recorded the worktree, Paseo's workspace there.
+function findWorkspace(wt) {
+  if (!wt) return null;
+  const real = (f) => {
     try {
-      paseo('workspace', 'archive', wsId);
-    } catch (e) {
-      left.push(`workspace ${wsId} (${paseoErr(e)})`);
+      return fs.realpathSync(f);
+    } catch {
+      return f;
     }
+  };
+  try {
+    return JSON.parse(paseo('workspace', 'ls', '--background', '--json')).find((w) => real(w.cwd) === real(wt))?.workspaceId || null;
+  } catch {
+    return null;
   }
-  if (tryGit(swarm.cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${ws.branch}`)) {
-    const own = tryGit(swarm.cwd, 'rev-list', '--count', `${ws.base}..refs/heads/${ws.branch}`);
-    if (own !== '0' || tryGit(swarm.cwd, 'branch', '-D', ws.branch) === null) left.push(`branch ${ws.branch}`);
-  }
-  return left.length ? `\nLeft behind: ${left.join(', ')}; remove them before retrying.` : '';
 }
 
 // Best effort: the member is already marked killed or replaced, so a failure is reported, not fatal.
@@ -650,13 +669,16 @@ function launchSettings(o, fallback) {
   return { provider, mode: pick('mode', OPT_RE, from), thinking: pick('thinking', OPT_RE, from) };
 }
 
+// A member killed meanwhile keeps its record, so its name stays reserved and its agent is told it was removed.
 function removeMember(p, name) {
-  withLock(p.lock, () => {
+  const killed = withLock(p.lock, () => {
     const r = readJSON(p.members);
+    if (r.members[name]?.killed) return true;
     delete r.members[name];
     writeJSON(p.members, r);
+    return false;
   });
-  fs.rmSync(binPath(p, name), { force: true });
+  if (!killed) fs.rmSync(binPath(p, name), { force: true });
 }
 
 function setMember(p, name, patch) {
@@ -667,18 +689,28 @@ function setMember(p, name, patch) {
   });
 }
 
-// Records a freshly spawned agent, unless the member was killed while `paseo run` ran: kill archived only
-// the agent it knew, so the new one is archived here instead of running on unowned.
-function claimAgent(p, name, patch) {
+// While `paseo run` runs for a member, members.json marks it spawning, so a second respawn is refused
+// instead of replacing the same old agent twice. A mark older than any run can take is left by a crash.
+const SPAWN_MS = 5 * 60000;
+const spawning = (m) => !!m.spawning && now() - m.spawning < SPAWN_MS;
+
+// Records a freshly spawned agent, unless the member was killed while `paseo run` ran. Kill archived only the
+// agent it saw (the old one, or the new one if that joined first), so both are archived here if still live.
+function claimAgent(p, name, patch, old) {
   const killed = withLock(p.lock, () => {
     const r = readJSON(p.members);
     const m = r.members[name];
     if (!m || m.killed) return true;
     Object.assign(m, patch);
+    delete m.spawning;
     writeJSON(p.members, r);
     return false;
   });
-  if (killed) fail(`${name} was killed while its Paseo agent was spawning; ${archiveAgent(patch.agent_id) || 'no agent to archive'}.`);
+  if (!killed) return;
+  agentCache.at = 0;
+  const live = paseoAgents();
+  const gone = [patch.agent_id, old].filter((id) => id && live?.has(id) !== false).map(archiveAgent);
+  fail(`${name} was killed while its Paseo agent was spawning${gone.length ? `; ${gone.join('; ')}` : ''}.`);
 }
 
 async function cmdAdd(p, as, o) {
@@ -713,7 +745,7 @@ async function cmdAdd(p, as, o) {
   withLock(p.lock, () => {
     const r = readJSON(p.members);
     if (own(r.members, name)) fail(`"${name}" already exists`);
-    r.members[name] = { role, owner: as, ...settings, prompt_prefix: prefix, workspace, wake_mode: wake, channels, created_at: now(), killed: false };
+    r.members[name] = { role, owner: as, ...settings, prompt_prefix: prefix, workspace, wake_mode: wake, channels, created_at: now(), killed: false, spawning: now() };
     writeJSON(p.members, r);
   });
   writeBin(p, name);
@@ -727,10 +759,11 @@ async function cmdAdd(p, as, o) {
     throw e;
   }
   setMember(p, name, { brief_seq: msg.seq });
-  // The brief reopened a finished swarm, whose server may have exited; start it before the spawn can fail.
-  if (msg.reopened) await ensureServer();
   let agent;
   try {
+    // A finished swarm's server may have exited, and a retry after a failed reopening add no longer reopens,
+    // so every add makes sure the server runs (one ping when it does) before the spawn can fail.
+    await ensureServer();
     agent = spawnAgent(p, name, readJSON(p.members).members[name], swarm, ws);
   } catch (e) {
     removeMember(p, name);
@@ -972,10 +1005,28 @@ async function cmdRespawn(p, as, o) {
   if (!t || t.killed || ['coordinator', 'monitor'].includes(name)) fail(`no live worker ${name}`);
   if (as !== 'coordinator' && t.owner !== as) fail(`only the coordinator or ${t.owner} can respawn ${name}`);
   const settings = launchSettings(o, t);
+  const wsId = t.workspace_id || (t.workspace === 'branch' ? findWorkspace(getState(p, name)?.worktree) : null);
+  if (t.workspace === 'branch' && !wsId) fail(`cannot find ${name}'s own workspace (none recorded, and no Paseo workspace at the worktree its join recorded), so a new agent would land in the shared copy; respawn refused`);
+  // Under the lock: the agent this respawn displaces is the one recorded now, and only one respawn runs at a time.
+  const old = withLock(p.lock, () => {
+    const r = readJSON(p.members);
+    const m = r.members[name];
+    if (!m || m.killed) fail(`no live worker ${name}`);
+    if (spawning(m)) fail(`${name} is already being spawned; check status once that finishes`);
+    m.spawning = now();
+    writeJSON(p.members, r);
+    return m.agent_id;
+  });
   // New agent first: a failed spawn leaves the member, its settings and its old agent as they were.
-  const agent = spawnAgent(p, name, { ...t, ...settings }, swarm, t.workspace_id ? { workspace_id: t.workspace_id } : {});
-  claimAgent(p, name, { ...settings, ...agent });
-  const gone = archiveAgent(t.agent_id);
+  let agent;
+  try {
+    agent = spawnAgent(p, name, { ...t, ...settings }, swarm, wsId ? { workspace_id: wsId } : {});
+  } catch (e) {
+    setMember(p, name, { spawning: undefined });
+    throw e;
+  }
+  claimAgent(p, name, { ...settings, ...agent }, old);
+  const gone = old === agent.agent_id ? '' : archiveAgent(old);
   touch(p, as);
   console.log(`Respawned ${name} as Paseo agent ${agent.agent_id} (${settings.provider || 'default provider'})${gone ? `; ${gone}` : ''}. It rejoins from its cursor on its own.`);
 }
