@@ -1077,6 +1077,8 @@ function wakesFor(text) {
     else live.filter((n) => n.startsWith(`${t}-`) && /^\d+$/.test(n.slice(t.length + 1))).forEach((n) => to.add(n));
   }
   to.delete('monitor');
+  // A finished swarm wakes only the coordinator; the workers named get the post if the swarm reopens.
+  if (S.data.swarm.done) return { to: ['coordinator'], all: false, fallback: false, finished: true };
   return { to: [...to], all, fallback: !to.size };
 }
 function renderWakes() {
@@ -1086,7 +1088,7 @@ function renderWakes() {
   const chip = (n) => `<span class="wk">${beeHTML(byName()[n] || n, 'xs')}${esc(n)}</span>`;
   patch($('#wakes'), !text.trim() ? '<span>@name wakes that member. No mention goes to the coordinator.</span>'
     : w.fallback ? `<span>Wakes</span>${chip('coordinator')}<span class="faint">(no mention)</span>`
-    : `<span>Wakes</span>${w.to.length > 5 ? `${w.to.slice(0, 5).map(chip).join('')}<span>+${w.to.length - 5}</span>` : w.to.map(chip).join('')}${w.all ? '<span class="faint">(@all wakes everyone, almost never needed)</span>' : ''}`);
+    : `<span>Wakes</span>${w.to.length > 5 ? `${w.to.slice(0, 5).map(chip).join('')}<span>+${w.to.length - 5}</span>` : w.to.map(chip).join('')}${w.all ? '<span class="faint">(@all wakes everyone, almost never needed)</span>' : ''}${w.finished ? '<span class="faint">(swarm finished)</span>' : ''}`);
 }
 $('#sendhint').innerHTML = `<kbd>${MOD}</kbd> <kbd>↵</kbd>`;
 function growTA() { ta.style.height = '44px'; ta.style.height = Math.min(220, ta.scrollHeight) + 'px'; }
