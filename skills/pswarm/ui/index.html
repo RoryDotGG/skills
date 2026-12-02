@@ -719,7 +719,7 @@ $('#logo').style.backgroundImage = `url(${beeSprite('coordinator')})`;
 // ---------- status vocabulary ----------
 const ST = {
   working: { label: 'working', c: 'var(--ok)' }, starting: { label: 'starting', c: 'var(--faint)' },
-  waiting: { label: 'waiting', c: 'var(--faint)' },
+  waiting: { label: 'waiting', c: 'var(--faint)' }, blocked: { label: 'needs approval', c: 'var(--warn)' },
   stopped: { label: 'stopped', c: 'var(--faint)' }, finished: { label: 'finished', c: 'var(--ok)' }, killed: { label: 'killed', c: 'var(--faint)' },
 };
 const stOf = (s) => ST[s] || { label: s, c: 'var(--faint)' };
@@ -880,7 +880,7 @@ const memberOrder = (a, b) => (a.name === 'coordinator' ? -1 : b.name === 'coord
 function memberGroups() {
   const ms = S.data.members.slice().sort(memberOrder);
   return [
-    ['Active', ms.filter((m) => m.role !== 'monitor' && ['working', 'starting', 'quiet'].includes(m.status))],
+    ['Active', ms.filter((m) => m.role !== 'monitor' && ['working', 'starting', 'quiet', 'blocked'].includes(m.status))],
     ['Standing by', ms.filter((m) => m.role !== 'monitor' && ['waiting', 'stopped'].includes(m.status))],
     ['Finished', ms.filter((m) => m.role !== 'monitor' && m.status === 'finished')],
     ['System', ms.filter((m) => m.role === 'monitor' && m.status !== 'killed')],

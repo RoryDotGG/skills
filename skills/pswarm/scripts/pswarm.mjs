@@ -37,6 +37,7 @@ const PASEO = process.env.PASEO_CLI || 'paseo';
 const JOIN_MS = 3 * 60000;
 const DEFAULT_PORT = 47232;
 const TICK_MS = +process.env.PSWARM_TICK_MS || 5000; // delivery and monitor cadence
+const PERMIT_GRACE_MS = +process.env.PSWARM_PERMIT_GRACE_MS || 30000; // a pending permission this old is reported
 // Code version of this install: ensureServer replaces a running server whose code differs.
 const VERSION = (() => {
   const h = crypto.createHash('sha1');
@@ -296,25 +297,37 @@ const paseoErr = (e) => String(e.stderr || e.stdout || e.message).trim().split('
 // id -> Paseo status ('running', 'idle', ...) for every live agent on this daemon; null if paseo is unreachable.
 // Archived agents are absent. Cached briefly: the UI polls snapshots often. Inside the server only the
 // tick refreshes it (refreshAgents), so no request ever waits on paseo.
-let agentCache = { at: 0, map: null };
+// perms: agent id -> its pending permission prompt ({id, description, ...}). `paseo ls` reports an agent
+// stuck on a prompt as plain 'running', so only `paseo permit ls` shows that it is waiting on a human.
+let agentCache = { at: 0, map: null, perms: new Map() };
 let serving = false;
 const lsArgs = ['ls', '-g', '--background', '--json'];
+const permArgs = ['permit', 'ls', '--json'];
 const toMap = (out) => new Map(JSON.parse(out).map((a) => [a.id, a.status]));
+const toPerms = (out) => new Map(JSON.parse(out).map((x) => [x.agentId, x]));
 function paseoAgents() {
   if (serving || now() - agentCache.at < 2000) return agentCache.map;
   let map = null;
+  let perms = new Map();
   try {
     map = toMap(paseo(...lsArgs));
   } catch {}
-  agentCache = { at: now(), map };
+  try {
+    perms = toPerms(paseo(...permArgs));
+  } catch {}
+  agentCache = { at: now(), map, perms };
   return map;
 }
 async function refreshAgents() {
   let map = null;
+  let perms = new Map();
   try {
     map = toMap(await paseoAsync(...lsArgs));
   } catch {}
-  agentCache = { at: now(), map };
+  try {
+    perms = toPerms(await paseoAsync(...permArgs));
+  } catch {}
+  agentCache = { at: now(), map, perms };
 }
 // Paseo statuses: initializing, running, idle, error, closed. 'closed' is a stored agent with no loaded
 // session (after a daemon restart, say); `paseo send` loads it, so it is woken like an idle one. A status
@@ -424,6 +437,7 @@ function memberStatus(m, s, t = now(), joinFrom = m.created_at, done = false, ag
   const ps = m.agent_id ? agents.get(m.agent_id) : undefined;
   // Absent from `paseo ls` means archived or deleted: nothing will ever wake it.
   if (ps === undefined || ps === 'error') return 'stopped';
+  if (agentCache.perms.has(m.agent_id)) return 'blocked';
   if (BUSY.has(ps)) return s ? 'working' : 'starting';
   // An agent that went idle without joining failed to start. The clock runs from the owner's latest
   // add still waiting to join, since spawns follow a whole batch of adds.
@@ -461,7 +475,7 @@ function snapshot(p) {
     return {
       name, role: m.role, owner: m.owner, model: m.provider || 'inherit', workspace: m.workspace, wake_mode: m.wake_mode, agent_id: m.agent_id || null,
       channels: m.channels || [], killed: !!m.killed, created_at: m.created_at, brief_seq: m.brief_seq,
-      status, cursor, unread, pending, posts, last_post: lastPost,
+      status, cursor, unread, pending, posts, last_post: lastPost, permission: (m.agent_id && agentCache.perms.get(m.agent_id)) || null,
       activity: status === 'finished' ? 'finished' : s?.activity || '', activity_at: s?.activity_at || 0, branch: s?.branch || null,
     };
   });
@@ -678,9 +692,17 @@ Next: add workers with \`${coord} add --name <name> <<'EOF' ... brief ... EOF\` 
 write the plan file, open the UI, then end your turn. Posts for you arrive as messages from Paseo.`);
 }
 
+// Each provider's mode that runs without stopping for approval. Paseo has no such default for every provider:
+// Codex's default mode `auto` ("Default Permissions") asks before anything outside its sandbox, so a Codex
+// member spawned without a mode waits silently on a prompt.
+const UNATTENDED = { claude: 'auto', codex: 'auto-review', antigravity: 'full-access' };
+// Modes that stop for approval, flagged at spawn so an inherited one is not a surprise.
+const ASKING = { claude: ['default', 'acceptEdits', 'plan'], codex: ['auto'], antigravity: ['default', 'accept-edits', 'auto', 'plan'] };
+const family = (v) => String(v || '').split('/')[0];
+
 // Launch settings for a member: flags win, otherwise the fallback's (the caller's or the member's recorded)
 // provider, mode and thinking. Mode and thinking ids are per provider, so they are inherited only within
-// the same provider; otherwise Paseo picks the new provider's own (unattended for an unattended parent).
+// the same provider; a member on another provider gets that provider's unattended mode.
 function launchSettings(o, fallback) {
   const pick = (k, re, from) => {
     const v = o[k] === undefined ? from[k] : String(o[k]);
@@ -688,9 +710,14 @@ function launchSettings(o, fallback) {
     return v || null;
   };
   const provider = pick('provider', PROVIDER_RE, fallback);
-  const family = (v) => String(v || '').split('/')[0];
   const from = family(provider) === family(fallback.provider) ? fallback : {};
-  return { provider, mode: pick('mode', OPT_RE, from), thinking: pick('thinking', OPT_RE, from) };
+  let mode = pick('mode', OPT_RE, from);
+  if (!mode && provider) {
+    mode = UNATTENDED[family(provider)] || null;
+    if (!mode) fail(`no known unattended mode for provider ${family(provider)}; pass --mode with one that runs without approval prompts (ids from inspect_provider)`);
+  }
+  if (ASKING[family(provider)]?.includes(mode)) console.log(`Note: mode ${mode} on ${family(provider)} stops for approval prompts; the swarm stalls on each one until you answer it in Paseo.`);
+  return { provider, mode, thinking: pick('thinking', OPT_RE, from) };
 }
 
 // A member killed meanwhile keeps its record, so its name stays reserved and its agent is told it was removed.
@@ -1038,6 +1065,8 @@ async function cmdStatus(p, as, quiet = false) {
   for (const r of rows) console.log(r.map((c, i) => String(c).padEnd(w[i])).join('  ').trimEnd());
   const revive = members.filter(needsRevive);
   if (revive.length) console.log(`Stopped with unread mentions; their Paseo agent is gone or never joined, so revive each with \`respawn --name <n>\`: ${revive.map((m) => `${m.name} (#${m.pending.at(-1)})`).join(', ')}`);
+  const blocked = members.filter((m) => m.status === 'blocked');
+  if (blocked.length) console.log(`Blocked on a Paseo permission prompt only the user can answer (in Paseo): ${blocked.map((m) => `${m.name} (${String(m.permission.description || m.permission.name).slice(0, 120)})`).join('; ')}`);
   if (!quiet) touch(p, as);
   await reviveServer();
 }
@@ -1107,7 +1136,7 @@ async function cmdRespawn(p, as, o) {
   claimAgent(p, name, { ...settings, ...agent }, old);
   const gone = old === agent.agent_id ? '' : archiveAgent(old);
   touch(p, as);
-  console.log(`Respawned ${name} as Paseo agent ${agent.agent_id} (${settings.provider || 'default provider'})${gone ? `; ${gone}` : ''}. It rejoins from its cursor on its own.`);
+  console.log(`Respawned ${name} as Paseo agent ${agent.agent_id} (${[settings.provider || 'default provider', settings.mode && `mode ${settings.mode}`].filter(Boolean).join(', ')})${gone ? `; ${gone}` : ''}. It rejoins from its cursor on its own.`);
 }
 
 async function cmdTitle(p, as, o) {
@@ -1325,6 +1354,20 @@ async function monitorSwarm(s) {
     mon.nudged[m.name] = seq;
     save();
   }
+  // A permission prompt only a human can answer: tell the user once per prompt. The grace period leaves room
+  // for prompts that an auto-reviewer or a quick human answer clears on its own.
+  const seen = {};
+  for (const m of live) {
+    const x = m.permission;
+    if (!x?.id) continue;
+    const first = (seen[x.id] = mon.permits?.[x.id] ?? now());
+    if (first === true || now() - first < PERMIT_GRACE_MS) continue;
+    post(p, 'monitor', `@user [needs-you] ${m.name} is stuck on a Paseo permission prompt: ${String(x.description || x.name || 'approval needed').slice(0, 300)} Answer it in Paseo, or respawn ${m.name} with an unattended --mode.`, 'main', { kind: 'permission', about: m.name });
+    seen[x.id] = true;
+    mon.permits = seen;
+    save();
+  }
+  mon.permits = seen;
   const busy = live.some((m) => m.status === 'working' || m.status === 'starting');
   if (!busy && now() - last.time > 90000) {
     const sig = `${live.map((m) => `${m.name}:${m.status}`).join(',')}@${last.seq}`;
@@ -1372,7 +1415,9 @@ function boardSummary(board) {
       asks = asks.filter((a) => !to.has(a.agent) && !a.to.some((n) => to.has(n)));
     } else {
       asks = asks.filter((a) => a.agent !== x.agent);
-      if (x.to?.includes('user') || ASK_RE.test(x.text)) asks.push({ seq: x.seq, agent: x.agent, time: x.time, text: x.text.slice(0, 300), to: (x.to || []).filter((n) => n !== 'user') });
+      // The monitor's permission report is the blocked member's ask: that member's next post clears it.
+      if (x.kind === 'permission' && x.about) asks.push({ seq: x.seq, agent: x.about, time: x.time, text: x.text.slice(0, 300), to: [] });
+      else if (x.to?.includes('user') || ASK_RE.test(x.text)) asks.push({ seq: x.seq, agent: x.agent, time: x.time, text: x.text.slice(0, 300), to: (x.to || []).filter((n) => n !== 'user') });
     }
     last[x.agent] = { seq: x.seq, time: x.time, text: x.text.slice(0, 400) };
     for (const n of x.to || []) mentioned[n] = x.seq;
