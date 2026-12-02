@@ -323,3 +323,45 @@ test('review: member commands keep a healthy server of the same root, even from 
   T.C(['read']);
   assert.equal(T.server().pid, first);
 });
+
+test('review: a send acknowledged while the member is being respawned leaves the posts for the new agent', { timeout: 30000 }, async () => {
+  const T = setup();
+  const old = T.worker('w1');
+  const file = path.join(T.dir, 'members.json');
+  const edit = (fn) => {
+    const r = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fn(r.members.w1);
+    fs.writeFileSync(`${file}.t`, JSON.stringify(r));
+    fs.renameSync(`${file}.t`, file);
+  };
+  T.flag('slow-ack', 1500);
+  T.C(['post', '@w1 work']);
+  assert.ok(await until(() => T.has('ack-started')), 'the old agent accepted the send');
+  T.unflag('slow-ack');
+  // What respawn records while `paseo run` runs for the replacement.
+  edit((m) => (m.spawning = Date.now()));
+  assert.ok(await until(() => T.sends(old).length === 1));
+  await sleep(1500);
+  assert.equal(T.state('w1').last_read_seq, 1, 'no cursor move for an agent being replaced');
+  const fresh = 'agent-replacement';
+  T.setAgent(fresh, 'idle');
+  edit((m) => {
+    m.agent_id = fresh;
+    delete m.spawning;
+  });
+  assert.ok(await until(() => T.sends(fresh).some((c) => /@w1 work/.test(c.prompt))), 'the replacement got the post');
+});
+
+test('review: a member that becomes busy during a slow send to another is not queued a turn', { timeout: 30000 }, async () => {
+  const T = setup();
+  const w1 = T.worker('w1');
+  const w2 = T.worker('w2');
+  T.flag('slow-ack', 1800);
+  T.C(['post', '@w1 @w2 work']);
+  assert.ok(await until(() => T.has('ack-started')));
+  T.unflag('slow-ack');
+  T.setAgent(w2, 'running');
+  await sleep(2300);
+  assert.equal(T.sends(w1).length, 1);
+  assert.equal(T.sends(w2).length, 0, 'w2 is busy, so it reads the post itself');
+});

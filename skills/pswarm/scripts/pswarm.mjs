@@ -906,22 +906,31 @@ async function deliver(p) {
         await paseoAsync('send', rm.agent_id, '--behavior', 'queue', '--no-wait', '--prompt-file', f);
       } catch (e) {
         console.error(new Date().toISOString(), `delivery to ${name} (${rm.agent_id}) in ${p.id} failed:`, paseoErr(e));
+        await refreshAgents();
         continue;
       } finally {
         fs.rmSync(f, { force: true });
       }
       sentUpTo.set(key, box.next);
-      agentCache.map?.set(rm.agent_id, 'running'); // until the next `paseo ls` says otherwise
     }
     // The cursor moves only after Paseo accepted the send, so a server dying mid-send leaves the posts to be
-    // sent again. A member respawned while the send was in flight keeps them: they reached the old agent.
+    // sent again. A member respawned (or being respawned) since keeps them: they reached the old agent.
+    // The check and the write run under the members lock, which respawn takes to mark and swap the agent,
+    // so neither can land in between. Lock order is members, then state; nothing takes them the other way.
     const upTo = sentUpTo.get(key) ?? 0;
-    if (upTo <= cursor || own(readJSON(p.members).members, name)?.agent_id !== rm.agent_id) continue;
+    if (upTo <= cursor) continue;
     try {
-      advanceCursor(p, name, upTo, box ? { activity: `reading #${box.last}` } : {});
+      withLock(p.lock, () => {
+        // `spawning` is respawn's mark while `paseo run` runs; one older than 5 minutes was left by a crash.
+        const cur = own(readJSON(p.members).members, name);
+        if (cur?.agent_id !== rm.agent_id || now() - (cur.spawning || 0) < 5 * 60000) return;
+        advanceCursor(p, name, upTo, box ? { activity: `reading #${box.last}` } : {});
+      });
     } catch (e) {
       console.error(new Date().toISOString(), `cursor update for ${name} in ${p.id} failed (retried next tick):`, e.message);
     }
+    // A send can be slow, and the statuses read before it may be stale for the members still to come.
+    if (box) await refreshAgents();
   }
 }
 
