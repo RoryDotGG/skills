@@ -523,6 +523,12 @@ async function cmdStart(o) {
   const pad = (n) => String(n).padStart(2, '0');
   const id = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}-${crypto.randomBytes(2).toString('hex')}`;
   const p = paths(id);
+  // Workers are spawned with Claude Code's Agent tool, so other harnesses are refused before anything is written.
+  if (process.env.CLAUDECODE !== '1') {
+    fail(process.env.PASEO_AGENT_ID
+      ? '/swarm needs Claude Code\'s Agent tool, and CLAUDECODE=1 is not set here, so nothing was started.\nThis is a Paseo agent (PASEO_AGENT_ID is set), so use /pswarm instead: npx skills add RoryDotGG/skills --skill pswarm'
+      : '/swarm needs Claude Code, and CLAUDECODE=1 is not set here, so nothing was started.\nStart it from a Claude Code session.', 2);
+  }
   const s = await ensureServer(); // first, so a failed server start leaves no orphan swarm behind
   fs.mkdirSync(p.state, { recursive: true });
   const t = now();
@@ -540,6 +546,7 @@ Your board:  ${coord} <command>   (you are "coordinator")
 Plan file:   ${tilde(p.plan)}
 Next: add workers with \`${coord} add --name <name> <<'EOF' ... brief ... EOF\`, spawn each with the Agent call it prints,
 write the plan file, open the UI, then park with \`${coord} wait --timeout 0\` as a background Bash command.`);
+  if (process.env.PASEO_AGENT_ID) console.log('Tip: this Claude Code runs inside Paseo, where /pswarm runs swarms on any Paseo provider and wakes members without parking: npx skills add RoryDotGG/skills --skill pswarm');
 }
 
 async function cmdAdd(p, as, o) {

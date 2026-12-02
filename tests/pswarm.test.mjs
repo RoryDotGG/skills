@@ -81,7 +81,8 @@ function setup({ cwd } = {}) {
   const fake = mkdtemp('pswarm-fake-');
   const bin = path.join(fake, 'paseo');
   fs.writeFileSync(bin, FAKE, { mode: 0o755 });
-  const env = { ...process.env, PSWARM_ROOT: root, PASEO_CLI: bin, FAKE_PASEO_DIR: fake, PSWARM_TICK_MS: '300', PASEO_AGENT_ID: 'coord-1' };
+  // CLAUDECODE is set explicitly (a Codex agent in Paseo has none), so no run inherits Claude Code's.
+  const env = { ...process.env, CLAUDECODE: '', PSWARM_ROOT: root, PASEO_CLI: bin, FAKE_PASEO_DIR: fake, PSWARM_TICK_MS: '300', PASEO_AGENT_ID: 'coord-1' };
   const run = (args, { input = '', agent = 'coord-1', dir } = {}) => {
     try {
       return { code: 0, out: execFileSync(process.execPath, [CLI, ...args], { env: { ...env, PASEO_AGENT_ID: agent ?? '' }, input, cwd: dir, encoding: 'utf8' }) };
@@ -130,19 +131,33 @@ function pagePost(server, id, text) {
   });
 }
 
-test('start refuses outside a Paseo agent', () => {
-  const root = mkdtemp('pswarm-test-');
-  const env = { ...process.env, PSWARM_ROOT: root };
-  delete env.PASEO_AGENT_ID;
-  assert.throws(() => execFileSync(process.execPath, [CLI, 'start', '--title', 'x'], { env, encoding: 'utf8', stdio: 'pipe' }), /PASEO_AGENT_ID is not set/);
-  assert.ok(!fs.existsSync(path.join(root, 'server.json')), 'no server started');
-});
-
-test('start refuses when the paseo CLI cannot be reached, before creating anything', () => {
-  const root = mkdtemp('pswarm-test-');
-  const env = { ...process.env, PSWARM_ROOT: root, PASEO_AGENT_ID: 'coord-1', PASEO_CLI: path.join(root, 'no-such-paseo') };
-  assert.throws(() => execFileSync(process.execPath, [CLI, 'start', '--title', 'x'], { env, encoding: 'utf8', stdio: 'pipe' }), /cannot reach Paseo/);
-  assert.deepEqual(fs.readdirSync(root), [], 'no server and no swarm');
+test('start refuses outside a Paseo agent or without the paseo CLI, pointing Claude Code to /swarm', () => {
+  const root = path.join(mkdtemp('pswarm-test-'), 'root');
+  const refused = (extra) => {
+    const env = { ...process.env, PSWARM_ROOT: root, ...extra };
+    delete env.PASEO_AGENT_ID;
+    if (extra.PASEO_AGENT_ID) env.PASEO_AGENT_ID = extra.PASEO_AGENT_ID;
+    try {
+      execFileSync(process.execPath, [CLI, 'start', '--title', 'x'], { env, encoding: 'utf8', stdio: 'pipe' });
+    } catch (e) {
+      assert.equal(e.status, 2, e.stderr);
+      assert.equal(e.stdout, '');
+      assert.doesNotMatch(e.stderr, /\n\s+at /, 'no stack trace');
+      assert.equal(fs.existsSync(root), false, 'nothing written under the root');
+      return e.stderr;
+    }
+    assert.fail('start did not refuse');
+  };
+  const toSwarm = /This is Claude Code \(CLAUDECODE=1\), so use \/swarm instead: npx skills add RoryDotGG\/skills --skill swarm/;
+  const codex = refused({ CLAUDECODE: '' });
+  assert.match(codex, /^\/pswarm needs a Paseo agent with the paseo CLI, and PASEO_AGENT_ID is not set here/);
+  assert.doesNotMatch(codex, /\/swarm /);
+  assert.match(refused({ CLAUDECODE: '1' }), toSwarm);
+  const noCli = { PASEO_AGENT_ID: 'coord-1', PASEO_CLI: path.join(os.tmpdir(), 'no-such-paseo') };
+  const down = refused({ ...noCli, CLAUDECODE: '' });
+  assert.match(down, /^\/pswarm cannot reach Paseo through `[^`]*no-such-paseo` \(PASEO_CLI; /);
+  assert.match(down, /Check that Paseo is running/);
+  assert.match(refused({ ...noCli, CLAUDECODE: '1' }), toSwarm);
 });
 
 test('add spawns a Paseo agent with the caller\'s settings, and a failed spawn rolls the member back', () => {
@@ -238,7 +253,8 @@ test('the server delivers posts to idle joined members once, and leaves running 
   assert.deepEqual(sent.args.slice(2, 5), ['--behavior', 'queue', '--no-wait']);
   assert.match(sent.prompt, /^\[pswarm\] New board posts for "w1"[\s\S]*coordinator → @w1 @w2 .*next: build the parser/);
   assert.equal(sent.env_agent, null, 'the server sends as the harness, not as the coordinator');
-  assert.equal(T.state('w1').last_read_seq, 3);
+  // The cursor moves once the send has returned, a moment after the fake records the call.
+  assert.ok(await until(() => T.state('w1').last_read_seq === 3), 'w1\'s cursor moved past the delivered posts');
 
   // Once only, even when it goes idle again; nothing to the running w2 or to the coordinator, which had nothing.
   T.setAgent('agent-2', 'idle');

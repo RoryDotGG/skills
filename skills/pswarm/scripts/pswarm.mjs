@@ -649,13 +649,15 @@ async function cmdStart(o) {
   const pad = (n) => String(n).padStart(2, '0');
   const id = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}-${crypto.randomBytes(2).toString('hex')}`;
   const p = paths(id);
-  // The coordinator is woken by `paseo send` to its own agent id, so it must be a Paseo agent.
+  // The coordinator is woken by `paseo send` to its own agent id, so it must be a Paseo agent. Both refusals
+  // come before anything is written, and point Claude Code users to /swarm, which needs no Paseo.
   const agentId = process.env.PASEO_AGENT_ID;
-  if (!agentId) fail('PASEO_AGENT_ID is not set: run pswarm from inside a Paseo agent (use /swarm in plain Claude Code)');
+  const toSwarm = process.env.CLAUDECODE === '1' ? '\nThis is Claude Code (CLAUDECODE=1), so use /swarm instead: npx skills add RoryDotGG/skills --skill swarm' : '';
+  if (!agentId) fail(`/pswarm needs a Paseo agent with the paseo CLI, and PASEO_AGENT_ID is not set here, so nothing was started.${toSwarm || '\nStart it from an agent running in Paseo.'}`, 2);
   try {
     paseo('inspect', agentId, '--json');
   } catch (e) {
-    fail(`cannot reach Paseo through \`${PASEO}\` (${paseoErr(e)}); every member is spawned and woken through it, so nothing was started`);
+    fail(`/pswarm cannot reach Paseo through \`${PASEO}\` (PASEO_CLI; ${paseoErr(e)}), so nothing was started.${toSwarm || '\nCheck that Paseo is running and its CLI is on PATH, then try again.'}`, 2);
   }
   const s = await ensureServer(); // first, so a failed server start leaves no orphan swarm behind
   fs.mkdirSync(p.state, { recursive: true });
