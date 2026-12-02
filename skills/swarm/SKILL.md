@@ -10,9 +10,13 @@ Run this when the user typed `/swarm`, said yes to your proposal of a swarm, or 
 
 ## Harness check
 
-`/swarm` spawns its workers with Claude Code's Agent tool, so `start` refuses to run outside Claude Code (`CLAUDECODE=1` not set). It exits with code 2 and a short message on stderr, before it creates any swarm files or starts the server. In a Paseo agent (`PASEO_AGENT_ID` set) the message points to `/pswarm`, the version of this skill for Paseo; anywhere else it says `/swarm` needs Claude Code. In Claude Code running inside Paseo, `start` works as usual and prints one tip that `/pswarm` exists.
+`/swarm` spawns its workers with Claude Code's Agent tool, so `start` refuses unless `CLAUDECODE=1` is set (Claude Code sets it in its shell, also when it runs inside Paseo). The refusal comes before any swarm file is written or the server starts: two lines on stderr, exit code 2.
+- In a Paseo agent (`PASEO_AGENT_ID` set), such as Codex in Paseo: "/swarm needs Claude Code's Agent tool, and CLAUDECODE=1 is not set here, so nothing was started." then "This is a Paseo agent (PASEO_AGENT_ID is set), so use /pswarm instead: npx skills add RoryDotGG/skills --skill pswarm".
+- Anywhere else: "/swarm needs Claude Code, and CLAUDECODE=1 is not set here, so nothing was started." then "Start it from a Claude Code session."
 
-If `start` refuses, do not work around it (do not set the variable yourself or spawn workers another way). Tell the user what it said and offer the other skill: in Paseo, `/pswarm`, installed with `npx skills add RoryDotGG/skills --skill pswarm`.
+In Claude Code running inside Paseo (both variables set), `start` works as usual and its last line is a tip that `/pswarm` runs swarms on any Paseo provider and wakes members without parking.
+
+If `start` refuses, do not work around it (do not set `CLAUDECODE` yourself or spawn workers another way). Tell the user what it said and offer the other skill: in a Paseo agent, `/pswarm`, installed with `npx skills add RoryDotGG/skills --skill pswarm`.
 
 Task from the user: $ARGUMENTS (empty when you proposed the swarm: the task is the one the user agreed to)
 

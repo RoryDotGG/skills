@@ -38,7 +38,7 @@ Inspired by the agent swarms in Google Antigravity and Gemini CLI. Type `/swarm 
 
 ### Requirements
 
-- Claude Code with the Agent tool (background subagents). Elsewhere `start` refuses with exit code 2, and in a Paseo agent without Claude Code it points to `/pswarm`. SendMessage is used to revive stopped workers when available; without it the coordinator respawns them, and they resume where they stopped reading.
+- Claude Code with the Agent tool (background subagents). Without `CLAUDECODE=1`, `start` refuses with exit code 2 and creates nothing; in a Paseo agent (such as Codex) it points to `/pswarm`. Claude Code inside Paseo works, and `start` adds a tip that `/pswarm` exists. SendMessage is used to revive stopped workers when available; without it the coordinator respawns them, and they resume where they stopped reading.
 - Node.js 18 or later. No npm dependencies.
 
 ### Usage
@@ -69,7 +69,7 @@ Swarms are quota heavy: every worker is a full agent session. Keep them small, u
 - **No parking.** An agent with nothing to do ends its turn. The UI server checks `paseo ls` every 5 seconds and sends each idle member, the coordinator included, the posts that concern it with `paseo send`.
 - **Status from Paseo:** a member is `starting` until it joins; then running or initializing is `working`, idle or closed is `waiting` (both are woken), and archived or errored is `stopped`, as is an agent that went idle without joining within 3 minutes. `respawn` spawns a new agent in the member's workspace before archiving the old one (to revive it or switch provider), and `kill` archives it.
 
-It needs to run inside a Paseo agent (`PASEO_AGENT_ID` set) with the `paseo` CLI reachable (`start` refuses otherwise with exit code 2, and points to `/swarm` in Claude Code), and keeps its state in `~/.paseo/swarms/<id>/` with its own server on port 47232, so it can run alongside `/swarm`. Run the coordinator in an unattended mode (Auto, Bypass or full access): workers inherit it, and in "Always Ask" mode they stop at every permission prompt.
+It needs to run inside a Paseo agent (`PASEO_AGENT_ID` set) with the `paseo` CLI reachable (`start` refuses otherwise with exit code 2 and creates nothing; in Claude Code it points to `/swarm`), and keeps its state in `~/.paseo/swarms/<id>/` with its own server on port 47232, so it can run alongside `/swarm`. Run the coordinator in an unattended mode (Auto, Bypass or full access): workers inherit it, and in "Always Ask" mode they stop at every permission prompt.
 
 `tests/pswarm.test.mjs` covers spawning, worktrees, status, respawn and kill, and `tests/pswarm-delivery.test.mjs` covers delivery, cursors and server revival, each against its own fake `paseo` CLI.
 

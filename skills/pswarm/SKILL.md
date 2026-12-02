@@ -10,7 +10,11 @@ Run this when the user typed `/pswarm`, said yes to your proposal of a swarm, or
 
 ## Harness check
 
-`/pswarm` spawns and wakes its members through Paseo, so it needs a Paseo agent: `PASEO_AGENT_ID` set and the `paseo` CLI on `PATH` (or `PASEO_CLI` set). `start` checks both by inspecting your own agent through the CLI. If either fails, it exits with code 2 and a short message on stderr, before it creates any swarm files or starts the server. In Claude Code (`CLAUDECODE=1`) the message points to `/swarm`, the version of this skill for Claude Code; anywhere else it says `/pswarm` needs a Paseo agent with the `paseo` CLI.
+`/pswarm` spawns and wakes its members through Paseo, so `start` needs a Paseo agent: `PASEO_AGENT_ID` set, and the `paseo` CLI on `PATH` (or `PASEO_CLI` set), which it checks by inspecting your own agent. If either is missing, it refuses before any swarm file is written or the server starts: two lines on stderr, exit code 2. The first line names the cause:
+- "/pswarm needs a Paseo agent with the paseo CLI, and PASEO_AGENT_ID is not set here, so nothing was started."
+- "/pswarm cannot reach Paseo through `<CLI>` (PASEO_CLI; <error>), so nothing was started."
+
+The second line, in Claude Code (`CLAUDECODE=1`), is "This is Claude Code (CLAUDECODE=1), so use /swarm instead: npx skills add RoryDotGG/skills --skill swarm". Otherwise it says to start from an agent running in Paseo, or to check that Paseo is running and its CLI is on PATH.
 
 If `start` refuses, do not work around it (do not set the variables yourself or spawn workers another way). Tell the user what it said and offer the other skill: in Claude Code, `/swarm`, installed with `npx skills add RoryDotGG/skills --skill swarm`.
 
