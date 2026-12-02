@@ -36,6 +36,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // runs the shell command in on-run first if that file exists, and `inspect` returns inspect.json if present.
 // `ls` fails while fail-ls exists and omits the ids listed in hide-ls; `workspace ls` lists workspaces.json.
 // With a path in worktree-dir, a new workspace checks its branch out there as a real git worktree.
+// `permit ls` lists permits.json: pending permission prompts in the real CLI's shape.
 const FAKE = `#!/usr/bin/env node
 const fs = require('fs'), path = require('path'), cp = require('child_process');
 const dir = process.env.FAKE_PASEO_DIR, a = process.argv.slice(2);
@@ -74,6 +75,7 @@ else if (a[0] === 'run') {
 else if (a[0] === 'archive') { delete agents[a[1]]; save(); }
 else if (a[0] === 'workspace' && a[1] === 'archive') console.log('{}');
 else if (a[0] === 'workspace' && a[1] === 'ls') console.log(JSON.stringify(load('workspaces.json', [])));
+else if (a[0] === 'permit' && a[1] === 'ls') console.log(JSON.stringify(load('permits.json', [])));
 `;
 
 function setup({ cwd } = {}) {
@@ -82,7 +84,7 @@ function setup({ cwd } = {}) {
   const bin = path.join(fake, 'paseo');
   fs.writeFileSync(bin, FAKE, { mode: 0o755 });
   // CLAUDECODE is set explicitly (a Codex agent in Paseo has none), so no run inherits Claude Code's.
-  const env = { ...process.env, CLAUDECODE: '', PSWARM_ROOT: root, PASEO_CLI: bin, FAKE_PASEO_DIR: fake, PSWARM_TICK_MS: '300', PASEO_AGENT_ID: 'coord-1' };
+  const env = { ...process.env, CLAUDECODE: '', PSWARM_ROOT: root, PASEO_CLI: bin, FAKE_PASEO_DIR: fake, PSWARM_TICK_MS: '300', PSWARM_PERMIT_GRACE_MS: '600', PASEO_AGENT_ID: 'coord-1' };
   const run = (args, { input = '', agent = 'coord-1', dir } = {}) => {
     try {
       return { code: 0, out: execFileSync(process.execPath, [CLI, ...args], { env: { ...env, PASEO_AGENT_ID: agent ?? '' }, input, cwd: dir, encoding: 'utf8' }) };
@@ -181,11 +183,19 @@ test('add spawns a Paseo agent with the caller\'s settings, and a failed spawn r
   assert.match(T.C(['add', '--name', 'x2', '--provider', 'bad provider', '--brief', 'b']).out, /not a valid Paseo provider/);
   assert.equal(T.C(['add', '--name', 'x3', '--provider', 'claude/claude-opus-4-8[1m]', '--brief', 'b']).code, 0, 'a bracketed model suffix is a valid provider');
 
-  // Mode and thinking ids are per provider: they are inherited within the caller's provider only.
+  // Mode and thinking ids are per provider: they are inherited within the caller's provider only. Another
+  // provider gets its own unattended mode, never Paseo's default (Codex's default `auto` asks for approval).
   fs.writeFileSync(path.join(T.fake, 'inspect.json'), JSON.stringify({ Provider: 'claude', Model: 'claude-opus-5-5', Mode: 'bypassPermissions', Thinking: 'high' }));
   const cx = T.C(['add', '--name', 'x4', '--provider', 'codex/gpt-5.4', '--brief', 'b']);
   assert.equal(cx.code, 0, cx.out);
-  assert.ok(!T.calls('run').at(-1).args.includes('--mode') && !T.calls('run').at(-1).args.includes('--thinking'));
+  assert.equal(T.calls('run').at(-1).args[T.calls('run').at(-1).args.indexOf('--mode') + 1], 'auto-review');
+  assert.ok(!T.calls('run').at(-1).args.includes('--thinking'));
+  assert.equal(T.members().x4.mode, 'auto-review');
+  assert.match(T.C(['add', '--name', 'x6', '--provider', 'opencode', '--brief', 'b']).out, /no known unattended mode for provider opencode; pass --mode/);
+  assert.equal(T.members().x6, undefined, 'a refused add keeps nothing');
+  const asking = T.C(['add', '--name', 'x7', '--provider', 'codex', '--mode', 'auto', '--brief', 'b']);
+  assert.equal(asking.code, 0, asking.out);
+  assert.match(asking.out, /mode auto on codex stops for approval prompts/);
   assert.equal(T.C(['add', '--name', 'x5', '--provider', 'claude/claude-sonnet-5-5', '--brief', 'b']).code, 0);
   assert.equal(T.calls('run').at(-1).args[T.calls('run').at(-1).args.indexOf('--mode') + 1], 'bypassPermissions');
   fs.rmSync(path.join(T.fake, 'inspect.json'));
@@ -297,10 +307,10 @@ test('status comes from Paseo, a gone agent is flagged for respawn, respawn repl
 
   const r = T.C(['respawn', '--name', 'w1', '--provider', 'codex']);
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /Respawned w1 as Paseo agent agent-\d+ \(codex\)/);
+  assert.match(r.out, /Respawned w1 as Paseo agent agent-\d+ \(codex, mode auto-review\)/);
   const fresh = T.members().w1.agent_id;
   assert.equal(fresh, 'agent-4');
-  assert.deepEqual([T.members().w1.provider, T.members().w1.mode, T.members().w1.thinking], ['codex', null, null], 'claude\'s mode is not carried to codex');
+  assert.deepEqual([T.members().w1.provider, T.members().w1.mode, T.members().w1.thinking], ['codex', 'auto-review', null], 'claude\'s mode is not carried to codex; codex gets its unattended one');
   assert.match(T.as('w1', fresh)(['join']).out, /fresh instance of w1/);
 
   // A failed respawn changes nothing: w2 keeps its settings and its running agent, and a plain retry works.
@@ -319,6 +329,38 @@ test('status comes from Paseo, a gone agent is flagged for respawn, respawn repl
   assert.equal(T.agents()[w2], undefined);
   assert.equal(T.agents()[fresh], 'running', 'killing w2 leaves w1\'s agent alone');
   assert.match(T.as('w2', w2)(['post', 'hello']).out, /removed from the swarm/);
+});
+
+test('a member stuck on a Paseo permission prompt reads as blocked, and the user hears about it once', { timeout: 30000 }, async () => {
+  const T = setup();
+  assert.equal(T.C(['add', '--name', 'v', '--provider', 'codex', '--mode', 'auto', '--brief', 'verify things']).code, 0);
+  T.as('v', 'agent-2')(['join']);
+  // Paseo's `ls` still says running; only `permit ls` shows the prompt (shape taken from the real CLI).
+  const permit = { id: 'permission-exec-1', agentId: 'agent-2', agentShortId: 'agent-2', name: 'CodexBash', description: 'Do you want to allow `touch ~/x` to run outside the sandbox?' };
+  fs.writeFileSync(path.join(T.fake, 'permits.json'), JSON.stringify([permit]));
+  const st = T.C(['status']).out;
+  assert.match(st, /^v\s+worker\s+blocked/m);
+  assert.match(st, /Blocked on a Paseo permission prompt only the user can answer \(in Paseo\): v \(Do you want to allow/);
+
+  const board = () => fs.readFileSync(path.join(T.root, T.id, 'board.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const reports = () => board().filter((x) => x.kind === 'permission');
+  assert.ok(await until(() => reports().length === 1), 'the monitor reports the prompt');
+  const x = reports()[0];
+  assert.deepEqual([x.agent, x.about, x.to], ['monitor', 'v', ['user']]);
+  assert.match(x.text, /^@user \[needs-you\] v is stuck on a Paseo permission prompt: Do you want to allow `touch ~\/x`/);
+  await sleep(1500);
+  assert.equal(reports().length, 1, 'one report per prompt, not one per tick');
+
+  // The overview lists it as v's ask, so it shows in Waiting on you, until v posts again.
+  const api = async () => (await fetch(`http://127.0.0.1:${T.server.port}/api/swarm?swarm=${T.id}`, { headers: { 'X-Swarm-Token': T.server.token } })).json();
+  let d = await api();
+  assert.deepEqual(d.summary.asks.map((a) => [a.agent, a.seq]), [['v', x.seq]]);
+  assert.equal(d.members.find((m) => m.name === 'v').status, 'blocked');
+  fs.writeFileSync(path.join(T.fake, 'permits.json'), '[]');
+  assert.equal(T.as('v', 'agent-2')(['post', '@coordinator [done] verified']).code, 0);
+  assert.ok(await until(() => T.C(['status']).out.match(/^v\s+worker\s+working/m)));
+  d = await api();
+  assert.deepEqual(d.summary.asks, []);
 });
 
 test('a kill while add or respawn is still in paseo run archives the agent that run creates', () => {
